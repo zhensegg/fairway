@@ -97,6 +97,7 @@ upstream="b"
         .spawn()
         .unwrap();
     let _proxy = Proxy(child, dir);
+    let admin_addr = control;
     let mut control = loop {
         if let Ok(stream) = TcpStream::connect(control) {
             break stream;
@@ -153,4 +154,18 @@ upstream="b"
         }
         assert_eq!(String::from_utf8(data).unwrap().trim(), body);
     }
+    let mut admin = TcpStream::connect(admin_addr).unwrap();
+    admin
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    admin
+        .write_all(b"GET /stats HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut raw = String::new();
+    admin.read_to_string(&mut raw).unwrap();
+    let stats: serde_json::Value =
+        serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(stats["requests_total"], 2);
+    assert_eq!(stats["unmatched"]["codes"]["404"], 1);
+    assert_eq!(stats["upstreams"][1]["traffic"]["codes"]["200"], 1);
 }

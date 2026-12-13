@@ -593,30 +593,7 @@ async fn forward_once(
 ) -> std::io::Result<bool> {
     let snap = sh.snap.load_full();
     let shard = &snap.registry.shards[sh.shard_idx];
-    let t0 = Instant::now();
-    shard.requests.fetch_add(1, Relaxed);
-    shard.in_flight.fetch_add(1, Relaxed);
-    let res = forward_inner(&snap, sh, req, remote_ip, down).await;
-    shard.in_flight.fetch_sub(1, Relaxed);
-    match res {
-        Ok(keep) => {
-            shard.record_latency(t0.elapsed().as_micros() as u64);
-            Ok(keep)
-        }
-        Err(e) => {
-            shard.errors.fetch_add(1, Relaxed);
-            Err(e)
-        }
-    }
-}
-
-async fn forward_inner(
-    snap: &Arc<fairway::core::Snapshot>,
-    sh: &Rc<Shared>,
-    req: &ReqHead,
-    remote_ip: &str,
-    down: &mut Conn<SrvIo>,
-) -> std::io::Result<bool> {
+    let mut observation = shard.start();
     let hosts = req
         .hdrs
         .iter()
@@ -628,38 +605,64 @@ async fn forward_inner(
     let up = match route {
         Ok(Some(up)) => up,
         Ok(None) => {
+            observation.finish(404, true);
             write_error(down, 404, "no route").await?;
             return Ok(false);
         }
         Err(_) => {
+            observation.finish(400, true);
             write_error(down, 400, "invalid request host or URI").await?;
             return Ok(false);
         }
     };
-    let shard = &snap.registry.shards[sh.shard_idx];
+    observation.route(up.idx);
+    if req
+        .content_length
+        .is_some_and(|cl| cl > snap.core.max_body_bytes)
+    {
+        observation.finish(413, true);
+        write_error(down, 413, "request body too large").await?;
+        return Ok(false);
+    }
+    if req.expects_continue {
+        send(&mut down.s, b"HTTP/1.1 100 Continue\r\n\r\n".to_vec()).await?;
+    }
     let actives = &shard.host_active[up.idx];
     let Some(host_idx) = shard.lb.pick(up, actives) else {
+        observation.finish(503, true);
         write_error(down, 503, "no healthy upstream host").await?;
         return Ok(false);
     };
     let host = up.hosts[host_idx].clone();
-    actives[host_idx].fetch_add(1, Relaxed);
+    let _active = fairway::stats::Active::new(&actives[host_idx]);
     shard.host_requests[up.idx][host_idx].fetch_add(1, Relaxed);
 
-    let outcome = exchange(sh, req, remote_ip, up, &host, down).await;
-    actives[host_idx].fetch_sub(1, Relaxed);
-
-    match outcome {
-        Ok(keep) => {
-            host.mark_success();
-            Ok(keep)
-        }
-        Err(e) => {
-            host.mark_failure();
-            host.errors.fetch_add(1, Relaxed);
-            Err(e)
-        }
+    let mut response = ResponseMeter {
+        observation: &mut observation,
+        timeout: snap.core.request_timeout,
+    };
+    let outcome = exchange(sh, req, remote_ip, up, &host, down, &mut response).await;
+    if outcome.is_err() && !observation.finished() {
+        host.mark_failure();
+        host.errors.fetch_add(1, Relaxed);
+        let code = if outcome
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+        {
+            504
+        } else {
+            502
+        };
+        observation.finish(code, true);
+        write_error(down, code, "upstream error").await?;
+        return Ok(false);
     }
+    outcome
+}
+
+struct ResponseMeter<'a, 'b> {
+    observation: &'a mut fairway::stats::Observation<'b>,
+    timeout: Option<std::time::Duration>,
 }
 
 async fn exchange(
@@ -669,6 +672,7 @@ async fn exchange(
     up: &Arc<fairway::lb::Upstream>,
     host: &std::sync::Arc<Host>,
     down: &mut Conn<SrvIo>,
+    meter: &mut ResponseMeter<'_, '_>,
 ) -> std::io::Result<bool> {
     let has_body = req.content_length.is_some() || req.chunked;
     let idempotent = matches!(
@@ -701,7 +705,7 @@ async fn exchange(
     let mut attempt = 0usize;
     loop {
         attempt += 1;
-        match run_exchange(sh, req, &head, host, down, &mut uc).await {
+        match run_exchange(meter, req, &head, host, down, &mut uc).await {
             Ok((keep_down, reuse_up)) => {
                 if reuse_up {
                     let Conn { s, buf: _ } = uc; // destructure moves stream out
@@ -712,7 +716,12 @@ async fn exchange(
             Err(e) => {
                 // A pooled conn may have died since last use; retry on a fresh
                 // connection when replay is safe (no request body).
-                if !has_body && idempotent && attempt < attempts {
+                if !meter.observation.finished()
+                    && e.kind() != std::io::ErrorKind::TimedOut
+                    && !has_body
+                    && idempotent
+                    && attempt < attempts
+                {
                     uc = connect_up(host.addr, tls.as_ref(), host.authority.host()).await?;
                     continue;
                 }
@@ -724,7 +733,7 @@ async fn exchange(
 
 /// Returns (downstream_keep_alive, upstream_reusable).
 async fn run_exchange(
-    sh: &Rc<Shared>,
+    meter: &mut ResponseMeter<'_, '_>,
     req: &ReqHead,
     head: &[u8],
     host: &std::sync::Arc<Host>,
@@ -750,6 +759,7 @@ async fn run_exchange(
             switching: bool,
         },
     }
+    let start = Instant::now();
     let (mut out, body, resp_close, switching) = loop {
         let action = {
             let mut hdrs = [httparse::EMPTY_HEADER; 128];
@@ -758,7 +768,16 @@ async fn run_exchange(
                 httparse::Status::Partial => Parsed::Partial,
                 httparse::Status::Complete(head_len) => {
                     let code = resp.code.unwrap_or(502);
+                    if !(100..=999).contains(&code) {
+                        return Err(io_err("invalid response code"));
+                    }
+                    // A provisional response is not a second visitor request.
+                    if code < 200 && code != 101 {
+                        uc.buf.drain(..head_len);
+                        continue;
+                    }
                     host.note_status(code);
+                    meter.observation.finish(code, false);
                     let reason = resp.reason.unwrap_or("").as_bytes().to_vec();
 
                     let mut out = Vec::with_capacity(head_len + 64);
@@ -839,7 +858,12 @@ async fn run_exchange(
                 if uc.buf.len() > MAX_HEAD {
                     return Err(io_err("response head too large"));
                 }
-                let r = fill(uc).await?;
+                let r = match meter.timeout {
+                    Some(d) => monoio::time::timeout(d.saturating_sub(start.elapsed()), fill(uc))
+                        .await
+                        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??,
+                    None => fill(uc).await?,
+                };
                 if r == 0 {
                     return Err(io_err("eof before response head"));
                 }
@@ -893,7 +917,6 @@ async fn run_exchange(
     }
 
     let reuse_up = !force_close && uc.buf.is_empty();
-    let _ = sh;
     Ok((keep_down, reuse_up))
 }
 
@@ -964,8 +987,13 @@ pub async fn accept_loop(listener: monoio::net::TcpListener, shared: Rc<Shared>)
         };
         let (s, peer) = accepted;
         let _ = s.set_nodelay(true);
+        let Some(guard) = fairway::worker::ConnGuard::acquire(shared.snap.load().core.max_conns)
+        else {
+            continue;
+        };
         let sh = shared.clone();
         monoio::spawn(async move {
+            let _guard = guard;
             let conn = {
                 let server = sh.tls_view().server.clone();
                 match server {
@@ -999,22 +1027,11 @@ async fn serve_client(
     peer: SocketAddr,
 ) -> std::io::Result<()> {
     let ip = peer.ip().to_string();
-    let (head_to, max_body) = {
-        let snap = sh.snap.load();
-        (snap.core.header_read_timeout, snap.core.max_body_bytes)
-    };
     loop {
+        let head_to = sh.snap.load().core.header_read_timeout;
         let Some(req) = read_request(&mut down, head_to).await? else {
             return Ok(());
         };
-        if req.content_length.is_some_and(|cl| cl > max_body) {
-            write_error(&mut down, 413, "request body too large").await?;
-            // body unread: connection state is desynced, close it
-            return Ok(());
-        }
-        if req.expects_continue {
-            send(&mut down.s, b"HTTP/1.1 100 Continue\r\n\r\n".to_vec()).await?;
-        }
         let keep = forward_once(&sh, &req, &ip, &mut down)
             .await
             .unwrap_or(false);

@@ -11,13 +11,14 @@ static START: OnceLock<Instant> = OnceLock::new();
 
 /// Milliseconds since process start.
 pub fn now_ms() -> u64 {
-    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    1 + START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 pub struct Host {
     pub addr: SocketAddr,
     pub authority: Authority,
     healthy: AtomicBool,
+    pub probe: std::sync::Mutex<Option<crate::health::Probe>>,
     failing_since: AtomicU64,
     pub errors: AtomicU64,
     /// Consecutive 5xx responses (circuit breaker counter).
@@ -56,6 +57,7 @@ impl Host {
             addr: sock,
             authority,
             healthy: AtomicBool::new(true),
+            probe: std::sync::Mutex::default(),
             failing_since: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             consec_5xx: AtomicU64::new(0),
@@ -77,7 +79,6 @@ impl Host {
     /// Passive: a request succeeded on this host.
     pub fn mark_success(&self) {
         self.failing_since.store(0, Ordering::Relaxed);
-        self.healthy.store(true, Ordering::Relaxed);
         self.consec_5xx.store(0, Ordering::Relaxed);
     }
 
@@ -88,8 +89,8 @@ impl Host {
             if n >= self.breaker_threshold as u64 {
                 self.failing_since.store(now_ms(), Ordering::Relaxed);
             }
-        } else if status < 500 {
-            self.consec_5xx.store(0, Ordering::Relaxed);
+        } else {
+            self.mark_success();
         }
     }
 

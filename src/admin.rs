@@ -18,7 +18,7 @@ use tokio::sync::watch;
 use crate::config::Config;
 use crate::config_store::Store;
 use crate::core::{Core, SharedSnap, Snapshot};
-use crate::stats::{Registry, LAT_BUCKETS};
+use crate::stats::Registry;
 use crate::worker::{BoxError, DynBody, ACTIVE_CONNS};
 
 /// Reloadable runtime shared between admin endpoint and SIGHUP handler.
@@ -222,7 +222,8 @@ async fn admin_handle(ctx: AdminCtx, req: Request<Incoming>) -> Response<DynBody
 
 pub(crate) fn stats_json(core: &Core, registry: &Registry) -> Value {
     let elapsed = core.started.elapsed().as_secs_f64();
-    let total = registry.total_requests();
+    let (traffic, groups) = registry.snapshot();
+    let total = traffic.responses();
     let upstreams: Vec<Value> = core
         .upstreams
         .iter()
@@ -240,6 +241,7 @@ pub(crate) fn stats_json(core: &Core, registry: &Registry) -> Value {
                     }
                     json!({
                         "addr": h.addr,
+                        "probe": h.probe.lock().unwrap().clone(),
                         "up": h.is_up(),
                         "healthy": h.is_healthy(),
                         "active": active,
@@ -249,6 +251,7 @@ pub(crate) fn stats_json(core: &Core, registry: &Registry) -> Value {
                 })
                 .collect();
             json!({
+                "traffic":groups[u.idx],
                 "name": u.name,
                 "strategy": match u.strategy {
                     crate::config::Strategy::RoundRobin => "round_robin",
@@ -266,15 +269,20 @@ pub(crate) fn stats_json(core: &Core, registry: &Registry) -> Value {
         })
         .collect();
     json!({
+        "generation":registry.generation,
+        "elapsed_ms":core.started.elapsed().as_millis() as u64,
+        "unmatched":groups.last(),
+        "cancelled_total":traffic.cancelled,
+        "latency_p95_us":traffic.percentile(95).unwrap_or(0),
         "uptime_secs": elapsed.round() as u64,
         "requests_total": total,
-        "errors_total": registry.total_errors(),
+        "errors_total": traffic.errors(),
         "in_flight": registry.total_in_flight(),
         "rps": (total as f64 / elapsed.max(1e-9)) as u64,
-        "latency_p50_us": registry.latency_percentile(0.50).unwrap_or(0),
-        "latency_p90_us": registry.latency_percentile(0.90).unwrap_or(0),
-        "latency_p99_us": registry.latency_percentile(0.99).unwrap_or(0),
-        "avg_latency_us": registry.avg_latency_us().unwrap_or(0),
+        "latency_p50_us": traffic.percentile(50).unwrap_or(0),
+        "latency_p90_us": traffic.percentile(90).unwrap_or(0),
+        "latency_p99_us": traffic.percentile(99).unwrap_or(0),
+        "avg_latency_us": traffic.latency_us.checked_div(total).unwrap_or(0),
         "active_conns": ACTIVE_CONNS.load(Relaxed),
         "tls_terminated": core.tls.is_some(),
         "upstreams": upstreams,
@@ -285,11 +293,12 @@ fn render_prometheus(core: &Core, registry: &Registry) -> String {
     use std::fmt::Write as _;
     let mut s = String::with_capacity(4096);
 
-    let total = registry.total_requests();
+    let (traffic, groups) = registry.snapshot();
+    let total = traffic.responses();
     writeln!(s, "# TYPE fairway_requests_total counter").unwrap();
     writeln!(s, "fairway_requests_total {total}").unwrap();
     writeln!(s, "# TYPE fairway_errors_total counter").unwrap();
-    writeln!(s, "fairway_errors_total {}", registry.total_errors()).unwrap();
+    writeln!(s, "fairway_errors_total {}", traffic.errors()).unwrap();
     writeln!(s, "# TYPE fairway_in_flight gauge").unwrap();
     writeln!(s, "fairway_in_flight {}", registry.total_in_flight()).unwrap();
     writeln!(s, "# TYPE fairway_active_conns gauge").unwrap();
@@ -303,12 +312,11 @@ fn render_prometheus(core: &Core, registry: &Registry) -> String {
     .unwrap();
 
     // Latency histogram (cumulative over power-of-two microsecond buckets).
-    let hist = registry.merged_hist();
+    let hist = traffic.hist;
     let count: u64 = hist.iter().sum();
     writeln!(s, "# TYPE fairway_request_duration_seconds histogram").unwrap();
     let mut cum = 0u64;
-    let mut sum_us: u128 = 0;
-    for (b, c) in hist.iter().enumerate() {
+    for (b, c) in hist[..hist.len() - 1].iter().enumerate() {
         cum += c;
         let upper_s = (1u128 << b.min(62)) as f64 / 1_000_000.0;
         writeln!(
@@ -316,8 +324,6 @@ fn render_prometheus(core: &Core, registry: &Registry) -> String {
             "fairway_request_duration_seconds_bucket{{le=\"{upper_s:.6}\"}} {cum}"
         )
         .unwrap();
-        let mid = ((1u64 << b) / 2).max(1);
-        sum_us += (*c as u128) * mid as u128;
     }
     writeln!(
         s,
@@ -327,29 +333,43 @@ fn render_prometheus(core: &Core, registry: &Registry) -> String {
     writeln!(
         s,
         "fairway_request_duration_seconds_sum {}",
-        sum_us as f64 / 1_000_000.0
+        traffic.latency_us as f64 / 1_000_000.0
     )
     .unwrap();
     writeln!(s, "fairway_request_duration_seconds_count {count}").unwrap();
 
+    writeln!(s, "# TYPE fairway_host_up gauge").unwrap();
+    writeln!(s, "# TYPE fairway_host_healthy gauge").unwrap();
+    writeln!(s, "# TYPE fairway_host_active gauge").unwrap();
+    writeln!(s, "# TYPE fairway_host_requests_total counter").unwrap();
+    writeln!(s, "# TYPE fairway_host_errors_total counter").unwrap();
+    writeln!(s, "# TYPE fairway_responses_total counter").unwrap();
+    let escape = |v: &str| {
+        v.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+    };
     for u in &core.upstreams {
+        let name = escape(&u.name);
+        for (code, count) in &groups[u.idx].codes {
+            writeln!(
+                s,
+                "fairway_responses_total{{upstream=\"{name}\",code=\"{code}\"}} {count}"
+            )
+            .unwrap();
+        }
         for (hi, h) in u.hosts.iter().enumerate() {
-            let tag = format!("{{upstream=\"{}\",host=\"{}\"}}", u.name, h.addr);
+            let tag = format!("{{upstream=\"{}\",host=\"{}\"}}", name, h.addr);
             let mut active = 0usize;
             let mut requests = 0u64;
             for shard in &registry.shards {
                 active += shard.host_active[u.idx][hi].load(Relaxed);
                 requests += shard.host_requests[u.idx][hi].load(Relaxed);
             }
-            writeln!(s, "# TYPE fairway_host_up gauge").unwrap();
             writeln!(s, "fairway_host_up{tag} {}", u8::from(h.is_up())).unwrap();
-            writeln!(s, "# TYPE fairway_host_healthy gauge").unwrap();
             writeln!(s, "fairway_host_healthy{tag} {}", u8::from(h.is_healthy())).unwrap();
-            writeln!(s, "# TYPE fairway_host_active gauge").unwrap();
             writeln!(s, "fairway_host_active{tag} {active}").unwrap();
-            writeln!(s, "# TYPE fairway_host_requests_total counter").unwrap();
             writeln!(s, "fairway_host_requests_total{tag} {requests}").unwrap();
-            writeln!(s, "# TYPE fairway_host_errors_total counter").unwrap();
             writeln!(
                 s,
                 "fairway_host_errors_total{tag} {}",
@@ -359,6 +379,5 @@ fn render_prometheus(core: &Core, registry: &Registry) -> String {
         }
     }
 
-    let _ = LAT_BUCKETS;
     s
 }

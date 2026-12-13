@@ -202,7 +202,9 @@ upstream = "{name}"
         plan["sites"] = [dict(host="a.test", path="/", apps=["web"], strategy="round_robin", retries=0)]
         api(dict(id="add", base=0, kind="apply", plan=plan))
         serial = self.issued("a.test")
-        status = api()["certificates"]["a.test"]
+        state = api()
+        self.assertEqual(state["stats"]["upstreams"][0]["traffic"]["codes"], {"200": 1})
+        status = state["certificates"]["a.test"]
         self.assertEqual(status["status"], "active")
         self.assertLess(status["renew_at"], status["expires"])
         stop(self.proxy)

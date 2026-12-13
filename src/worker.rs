@@ -97,10 +97,10 @@ impl AsyncWrite for ServerIo {
     }
 }
 
-struct ConnGuard;
+pub struct ConnGuard;
 
 impl ConnGuard {
-    fn acquire(limit: usize) -> Option<Self> {
+    pub fn acquire(limit: usize) -> Option<Self> {
         let cur = ACTIVE_CONNS.fetch_add(1, Relaxed);
         if cur >= limit {
             ACTIVE_CONNS.fetch_sub(1, Relaxed);
@@ -288,14 +288,15 @@ where
     let core = &snap.core;
     let shard = &snap.registry.shards[ctx.shard_idx];
 
-    shard.requests.fetch_add(1, Relaxed);
-    shard.in_flight.fetch_add(1, Relaxed);
+    let mut observation = shard.start();
 
     let method = req.method().clone();
 
     // Authenticated CONNECT tunnel ingress.
     if method == Method::CONNECT {
-        return Ok(handle_connect(core.clone(), req));
+        let response = handle_connect(core.clone(), req);
+        observation.finish(response.status().as_u16(), true);
+        return Ok(response);
     }
     let path = req.uri().path().to_string();
 
@@ -314,9 +315,8 @@ where
         None
     };
 
-    let fr = forward(ctx.as_ref(), &snap, remote, req).await;
-
-    shard.in_flight.fetch_sub(1, Relaxed);
+    let fr = forward(ctx.as_ref(), &snap, remote, req, &mut observation).await;
+    let proxy_error = fr.is_err();
 
     let (mut resp, upstream_label) = match fr {
         Ok(fr) => (fr.resp, fr.upstream_label),
@@ -325,6 +325,7 @@ where
             (error_response(&e, req_id.as_deref()), label)
         }
     };
+    observation.finish(resp.status().as_u16(), proxy_error);
     if let Some(id) = &req_id {
         if let Ok(v) = HeaderValue::from_str(id) {
             resp.headers_mut().insert("x-request-id", v);
@@ -432,6 +433,7 @@ async fn forward<B>(
     snap: &Arc<Snapshot>,
     remote: Option<SocketAddr>,
     req: Request<B>,
+    observation: &mut crate::stats::Observation<'_>,
 ) -> Result<ForwardResult, FwdError>
 where
     B: Body<Data = Bytes, Error = hyper::Error> + Send + 'static,
@@ -452,6 +454,7 @@ where
         .select(&parts.uri, hosts)
         .map_err(|_| FwdError::InvalidHost)?
         .ok_or(FwdError::NoRoute)?;
+    observation.route(upstream.idx);
 
     // body size limit on content-length fast path
     let clen = parts
@@ -543,7 +546,7 @@ where
             .map(|_| upstream.retries as usize)
             .unwrap_or(0);
 
-    actives[host_idx].fetch_add(1, Relaxed);
+    let _active = crate::stats::Active::new(&actives[host_idx]);
     shard.host_requests[upstream.idx][host_idx].fetch_add(1, Relaxed);
     let mut base_req = Some(Request::from_parts(parts, body.boxed_unsync()));
     let result = loop {
@@ -573,7 +576,11 @@ where
         let sent = match core.request_timeout {
             Some(d) => match tokio::time::timeout(d, fut).await {
                 Ok(inner) => inner,
-                Err(_elapsed) => break Err(FwdError::Timeout),
+                Err(_elapsed) => {
+                    host.mark_failure();
+                    host.errors.fetch_add(1, Relaxed);
+                    break Err(FwdError::Timeout);
+                }
             },
             None => fut.await,
         };
@@ -581,7 +588,6 @@ where
         match sent {
             Ok(resp) => {
                 host.note_status(resp.status().as_u16());
-                host.mark_success();
                 break Ok(resp);
             }
             Err(e) => {
@@ -594,8 +600,6 @@ where
             }
         }
     };
-
-    actives[host_idx].fetch_sub(1, Relaxed);
 
     match result {
         Ok(resp) => {
