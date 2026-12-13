@@ -11,6 +11,14 @@ flow against Pebble. Test your public DNS and port mapping with staging first.
 Binary handoff remains experimental.
 See [recovery](docs/CONFIGURATION.md#reload-and-upgrade) for state storage.
 
+## Zhensegg Cloud integration
+
+The optional [management API and installer](docs/MANAGEMENT.md) connect a
+dedicated Linux VPS to an owner using a single-use token. The outbound agent
+can report status, deploy a validated plan or restore a revision. The
+[OpenAPI 3.1 contract](docs/openapi.yaml) includes a reference control plane.
+Standalone configurations keep their existing file-based workflow.
+
 ## Run the demo
 
 ```sh

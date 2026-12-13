@@ -13,7 +13,8 @@ engine is the first release target. The optional io_uring engine shares
 configuration and routing, and needs separate transport tests.
 
 ```text
-operator / future Cloud agent -> local file -> Config -> validated snapshot
+operator -> local TOML         -> Config -> validated snapshot
+Cloud -> outbound agent -> local API -> managed revision journal
                                                            |
 visitor -> listener -> HTTP worker -> router -> upstream   |
                            ^-------------------------------+
@@ -26,11 +27,10 @@ visitor -> listener -> HTTP worker -> router -> upstream   |
 * **One request path per engine.** Keep routing decisions in the shared
   router. Worker threads never call Cloud. This lets a VPS continue serving
   its last accepted routes during a control plane outage.
-* **Separate management.** A future agent should stage changes locally,
-  verify the new route, then persist the confirmed revision for recovery.
-  This adds a local process but keeps credentials and Cloud outages out of
-  request handling. Fairway saves the last loadable configuration locally.
-  An agent must still verify that the application actually responds.
+* **Separate management.** The [outbound agent](MANAGEMENT.md) passes typed
+  plans to the local admin listener. Fairway checks the owner's app registry,
+  probes changed targets and atomically persists the revision before swapping
+  the snapshot. Cloud verifies actual publication externally as a separate step.
 
 ## Two engines
 

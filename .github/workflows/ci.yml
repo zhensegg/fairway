@@ -32,6 +32,7 @@ jobs:
             ~/.cargo/git
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
       - run: cargo fmt --all -- --check
+      - run: npx --yes @redocly/cli@2.14.4 lint docs/openapi.yaml
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo test --locked
       - run: cargo test --locked --all-features
@@ -56,12 +57,14 @@ jobs:
         run: |
           cargo build --locked --bins --features uring
           python3 tests/live.py
+          python3 tests/management.py
           python3 tests/acme.py
           target/debug/fairway-uring check config.toml
           if [[ -e /proc/sys/kernel/io_uring_disabled && $(cat /proc/sys/kernel/io_uring_disabled) != 0 ]]; then
             echo "::warning::Runner restricts io_uring. Only the default engine ran live."
           else
             FAIRWAY_BIN=target/debug/fairway-uring python3 tests/live.py
+            FAIRWAY_BIN=target/debug/fairway-uring python3 tests/management.py
             FAIRWAY_BIN=target/debug/fairway-uring python3 tests/acme.py
           fi
 
@@ -75,3 +78,17 @@ jobs:
       - run: docker compose config --quiet
       - name: Release image, domain routing and volume recovery
         run: python3 tests/compose.py
+      - name: Build installer from the release image and test enrollment
+        run: |
+          docker build -t fairway-bundle .
+          container=$(docker create fairway-bundle)
+          docker cp "$container:/usr/local/bin/fairway" "$RUNNER_TEMP/fairway"
+          docker rm "$container"
+          sh deploy/package.sh "$RUNNER_TEMP/fairway" dist
+          docker build -f tests/installer.Dockerfile -t fairway-install-test .
+          docker run --rm --hostname localhost --network none fairway-install-test
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fairway-linux-x86_64
+          path: dist/
+          if-no-files-found: error

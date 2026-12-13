@@ -1,0 +1,999 @@
+openapi: 3.1.0
+info:
+  title: Zhensegg Fairway management
+  version: 1.0.0
+  description: Management v1. The default origin is the local reference Cloud service. Local operations
+    override the server URL.
+  license:
+    name: See repository license
+    url: https://github.com/zhensegg/fairway/blob/main/LICENSE
+servers:
+- url: https://127.0.0.1:9443
+paths:
+  /v1/tokens:
+    post:
+      operationId: createTicket
+      summary: Issue a single-use ticket for the current account
+      security:
+      - Panel: []
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Invitation'
+        4XX:
+          $ref: '#/components/responses/Failure'
+        5XX:
+          $ref: '#/components/responses/Failure'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Ticket'
+  /v1/tokens/{token}:
+    delete:
+      operationId: cancelTicket
+      summary: Invalidate an unused ticket by its SHA-256 ID
+      security:
+      - Panel: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Revoked'
+        4XX:
+          $ref: '#/components/responses/Failure'
+        5XX:
+          $ref: '#/components/responses/Failure'
+      parameters:
+      - name: token
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+  /v1/enrollments:
+    post:
+      operationId: joinNode
+      summary: Exchange one ticket for a node identity
+      security:
+      - Join: []
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Identity'
+        4XX:
+          $ref: '#/components/responses/Failure'
+        5XX:
+          $ref: '#/components/responses/Failure'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Empty'
+  /v1/nodes:
+    get:
+      operationId: listNodes
+      summary: List up to 50 servers for the authenticated account
+      security:
+      - Panel: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Nodes'
+        4XX:
+          $ref: '#/components/responses/Failure'
+        5XX:
+          $ref: '#/components/responses/Failure'
+      parameters:
+      - name: after
+        in: query
+        required: false
+        schema:
+          type: string
+  /v1/nodes/{node}:
+    get:
+      operationId: getNode
+      summary: Read last reported state and sync time
+      security:
+      - Panel: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Node'
+        4XX:
+          $ref: '#/components/responses/Failure'
+        5XX:
+          $ref: '#/components/responses/Failure'
+      parameters:
+      - name: node
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[a-f0-9]{32}$
+    delete:
+      operationId: revokeNode
+      summary: Stop future synchronizations and expire pending jobs
+      security:
+      - Panel: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Revoked'
+        4XX:
+          $ref: '#/components/responses/Failure'
+        5XX:
+          $ref: '#/components/responses/Failure'
+      parameters:
+      - name: node
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[a-f0-9]{32}$
+  /v1/nodes/{node}/changes:
+    post:
+      operationId: queueChange
+      summary: Queue one versioned operation for up to 120 seconds
+      security:
+      - Panel: []
+      responses:
+        '202':
+          description: Queued. Poll the change resource for the final outcome.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Queued'
+        4XX:
+          $ref: '#/components/responses/Failure'
+        5XX:
+          $ref: '#/components/responses/Failure'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Change'
+      parameters:
+      - name: node
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[a-f0-9]{32}$
+    get:
+      operationId: listChanges
+      summary: List up to 25 recent operations
+      security:
+      - Panel: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Jobs'
+        4XX:
+          $ref: '#/components/responses/Failure'
+        5XX:
+          $ref: '#/components/responses/Failure'
+      parameters:
+      - name: node
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[a-f0-9]{32}$
+      - name: before
+        in: query
+        required: false
+        schema:
+          type: string
+  /v1/nodes/{node}/changes/{change}:
+    get:
+      operationId: getChange
+      summary: Read the requested plan and the node receipt
+      security:
+      - Panel: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+        4XX:
+          $ref: '#/components/responses/Failure'
+        5XX:
+          $ref: '#/components/responses/Failure'
+      parameters:
+      - name: node
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[a-f0-9]{32}$
+      - name: change
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[a-zA-Z0-9_-]{1,64}$
+  /v1/nodes/{node}/sync:
+    post:
+      operationId: syncNode
+      summary: Report observed state and request pending work
+      security:
+      - NodeKey: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Next'
+        4XX:
+          $ref: '#/components/responses/Failure'
+        5XX:
+          $ref: '#/components/responses/Failure'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Sync'
+      parameters:
+      - name: node
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[a-f0-9]{32}$
+  /v1/state:
+    servers:
+    - url: http://127.0.0.1:9999
+      description: Loopback on the VPS only.
+    get:
+      operationId: localState
+      summary: Read the active proxy revision and aggregate statistics
+      security:
+      - Local: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/State'
+        4XX:
+          $ref: '#/components/responses/Failure'
+        5XX:
+          $ref: '#/components/responses/Failure'
+  /v1/changes:
+    servers:
+    - url: http://127.0.0.1:9999
+      description: Loopback on the VPS only.
+    post:
+      operationId: localChange
+      summary: Validate, commit or restore a plan locally
+      security:
+      - Local: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Result'
+        4XX:
+          $ref: '#/components/responses/Failure'
+        5XX:
+          $ref: '#/components/responses/Failure'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Change'
+components:
+  securitySchemes:
+    Panel:
+      type: http
+      scheme: bearer
+      description: Owner-scoped backend key. Keep it out of the browser.
+    Join:
+      type: http
+      scheme: bearer
+      description: Single-use enrollment token valid for ten minutes.
+    NodeKey:
+      type: http
+      scheme: bearer
+      description: Per-node sync credential.
+    Local:
+      type: http
+      scheme: bearer
+      description: Local agent secret on the proxy host.
+  schemas:
+    Problem:
+      type: object
+      additionalProperties: false
+      properties:
+        type:
+          type: string
+        title:
+          type: string
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+      required:
+      - type
+      - title
+      - status
+    Site:
+      type: object
+      additionalProperties: false
+      properties:
+        host:
+          type: string
+          maxLength: 254
+          description: Exact ASCII DNS name.
+        path:
+          type: string
+          pattern: ^/
+          maxLength: 256
+        apps:
+          type: array
+          items:
+            type: string
+            pattern: ^[a-zA-Z0-9_-]{1,64}$
+          maxItems: 8
+          minItems: 1
+          uniqueItems: true
+        strategy:
+          type: string
+          enum:
+          - round_robin
+          - least_conn
+        retries:
+          type: integer
+          minimum: 0
+          maximum: 5
+      required:
+      - host
+      - path
+      - apps
+      - strategy
+      - retries
+    Plan:
+      type: object
+      additionalProperties: false
+      properties:
+        sites:
+          type: array
+          items:
+            $ref: '#/components/schemas/Site'
+          maxItems: 128
+        max_body_bytes:
+          type: integer
+          minimum: 1
+          maximum: 1073741824
+        request_timeout_ms:
+          type: integer
+          minimum: 100
+          maximum: 300000
+        max_conns:
+          type: integer
+          minimum: 1
+          maximum: 500000
+        access_log:
+          type: boolean
+      required:
+      - sites
+      - max_body_bytes
+      - request_timeout_ms
+      - max_conns
+      - access_log
+      example:
+        max_body_bytes: 33554432
+        request_timeout_ms: 30000
+        max_conns: 200000
+        access_log: false
+        sites:
+        - host: app.example.com
+          path: /
+          apps:
+          - web
+          strategy: round_robin
+          retries: 1
+    Change:
+      oneOf:
+      - type: object
+        additionalProperties: false
+        properties:
+          id:
+            type: string
+            pattern: ^[a-zA-Z0-9_-]{1,64}$
+          base:
+            type: integer
+            minimum: 0
+          kind:
+            type: string
+            enum:
+            - apply
+            - validate
+          plan:
+            $ref: '#/components/schemas/Plan'
+        required:
+        - id
+        - base
+        - kind
+        - plan
+      - type: object
+        additionalProperties: false
+        properties:
+          id:
+            type: string
+            pattern: ^[a-zA-Z0-9_-]{1,64}$
+          base:
+            type: integer
+            minimum: 0
+          kind:
+            type: string
+            enum:
+            - rollback
+          target:
+            type: integer
+            minimum: 0
+        required:
+        - id
+        - base
+        - kind
+        - target
+      example:
+        id: deploy_1
+        base: 0
+        kind: apply
+        plan:
+          max_body_bytes: 33554432
+          request_timeout_ms: 30000
+          max_conns: 200000
+          access_log: false
+          sites:
+          - host: app.example.com
+            path: /
+            apps:
+            - web
+            strategy: round_robin
+            retries: 1
+    Result:
+      type: object
+      additionalProperties: false
+      properties:
+        revision:
+          type: integer
+          minimum: 0
+        result:
+          type: string
+          enum:
+          - valid
+          - applied
+      required:
+      - revision
+      - result
+    Receipt:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          pattern: ^[a-zA-Z0-9_-]{1,64}$
+        status:
+          type: integer
+          minimum: 200
+          maximum: 599
+        result:
+          oneOf:
+          - $ref: '#/components/schemas/Result'
+          - $ref: '#/components/schemas/Problem'
+      required:
+      - id
+      - status
+      - result
+    Job:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          pattern: ^[a-zA-Z0-9_-]{1,64}$
+        created:
+          type: integer
+          description: Unix time in seconds
+        status:
+          type: string
+          enum:
+          - pending
+          - finished
+          - expired
+        receipt:
+          anyOf:
+          - $ref: '#/components/schemas/Receipt'
+          - type: 'null'
+        expires:
+          type: integer
+          description: Unix time in seconds
+        change:
+          $ref: '#/components/schemas/Change'
+      required:
+      - id
+      - created
+      - status
+      - receipt
+      - expires
+      - change
+    Jobs:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              id:
+                type: string
+                pattern: ^[a-zA-Z0-9_-]{1,64}$
+              created:
+                type: integer
+                description: Unix time in seconds
+              status:
+                type: string
+                enum:
+                - pending
+                - finished
+                - expired
+              receipt:
+                anyOf:
+                - $ref: '#/components/schemas/Receipt'
+                - type: 'null'
+              kind:
+                type: string
+                enum:
+                - apply
+                - rollback
+                - validate
+              base:
+                type: integer
+                minimum: 0
+            required:
+            - id
+            - created
+            - status
+            - receipt
+            - kind
+            - base
+          maxItems: 25
+        before:
+          anyOf:
+          - type: string
+          - type: 'null'
+      required:
+      - items
+      - before
+    Ticket:
+      type: object
+      additionalProperties: false
+      properties:
+        label:
+          type: string
+          minLength: 1
+          maxLength: 80
+        scope:
+          type: string
+          enum:
+          - read
+          - manage
+      required:
+      - label
+      - scope
+    Invitation:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        token:
+          type: string
+          format: password
+        expires:
+          type: integer
+          description: Unix time in seconds
+        install_command:
+          anyOf:
+          - type: string
+          - type: 'null'
+      required:
+      - id
+      - token
+      - expires
+      - install_command
+    Identity:
+      type: object
+      additionalProperties: false
+      properties:
+        node:
+          type: string
+          pattern: ^[a-f0-9]{32}$
+        owner:
+          type: string
+          pattern: ^[a-zA-Z0-9_-]{1,64}$
+        scope:
+          type: string
+          enum:
+          - read
+          - manage
+        key:
+          type: string
+          format: password
+      required:
+      - node
+      - owner
+      - scope
+      - key
+    Sync:
+      type: object
+      additionalProperties: false
+      properties:
+        owner:
+          type: string
+          pattern: ^[a-zA-Z0-9_-]{1,64}$
+        state:
+          anyOf:
+          - $ref: '#/components/schemas/State'
+          - type: 'null'
+        receipt:
+          anyOf:
+          - $ref: '#/components/schemas/Receipt'
+          - type: 'null'
+      required:
+      - owner
+      - state
+      - receipt
+    Next:
+      type: object
+      additionalProperties: false
+      properties:
+        owner:
+          type: string
+          pattern: ^[a-zA-Z0-9_-]{1,64}$
+        node:
+          type: string
+          pattern: ^[a-f0-9]{32}$
+        scope:
+          type: string
+          enum:
+          - read
+          - manage
+        change:
+          anyOf:
+          - $ref: '#/components/schemas/Change'
+          - type: 'null'
+      required:
+      - owner
+      - node
+      - scope
+      - change
+    State:
+      type: object
+      additionalProperties: false
+      properties:
+        version:
+          type: string
+        revision:
+          type: integer
+          minimum: 0
+        plan:
+          $ref: '#/components/schemas/Plan'
+        apps:
+          type: array
+          items:
+            type: string
+            pattern: ^[a-zA-Z0-9_-]{1,64}$
+          maxItems: 32
+        history:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              revision:
+                type: integer
+                minimum: 0
+              id:
+                type: string
+                pattern: ^[a-zA-Z0-9_-]{1,64}$
+              at:
+                type: integer
+                description: Unix time in seconds
+            required:
+            - revision
+            - id
+            - at
+          maxItems: 16
+        stats:
+          $ref: '#/components/schemas/Stats'
+        certificates:
+          type: object
+          additionalProperties:
+            type: object
+            additionalProperties: false
+            properties:
+              status:
+                type: string
+                enum:
+                - pending
+                - active
+                - renewing
+                - expired
+              expires:
+                anyOf:
+                - type: integer
+                  description: Unix time in seconds
+                - type: 'null'
+              renew_at:
+                anyOf:
+                - type: integer
+                  description: Unix time in seconds
+                - type: 'null'
+            required:
+            - status
+            - expires
+            - renew_at
+        automatic_https:
+          type: boolean
+      required:
+      - version
+      - revision
+      - plan
+      - apps
+      - history
+      - stats
+      - certificates
+      - automatic_https
+    Stats:
+      type: object
+      additionalProperties: false
+      properties:
+        uptime_secs:
+          type: integer
+          minimum: 0
+        requests_total:
+          type: integer
+          minimum: 0
+        errors_total:
+          type: integer
+          minimum: 0
+        in_flight:
+          type: integer
+          minimum: 0
+        rps:
+          type: integer
+          minimum: 0
+        latency_p50_us:
+          type: integer
+          minimum: 0
+        latency_p90_us:
+          type: integer
+          minimum: 0
+        latency_p99_us:
+          type: integer
+          minimum: 0
+        avg_latency_us:
+          type: integer
+          minimum: 0
+        active_conns:
+          type: integer
+          minimum: 0
+        tls_terminated:
+          type: boolean
+        upstreams:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              name:
+                type: string
+              strategy:
+                type: string
+              protocol:
+                type: string
+              tls:
+                type: boolean
+              retries:
+                type: integer
+                minimum: 0
+              health_check:
+                type: boolean
+              hosts:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
+                  properties:
+                    up:
+                      type: boolean
+                    healthy:
+                      type: boolean
+                    active:
+                      type: integer
+                      minimum: 0
+                    requests:
+                      type: integer
+                      minimum: 0
+                    errors:
+                      type: integer
+                      minimum: 0
+                  required:
+                  - up
+                  - healthy
+                  - active
+                  - requests
+                  - errors
+                maxItems: 8
+            required:
+            - name
+            - strategy
+            - protocol
+            - tls
+            - retries
+            - health_check
+            - hosts
+          maxItems: 128
+      required:
+      - uptime_secs
+      - requests_total
+      - errors_total
+      - in_flight
+      - rps
+      - latency_p50_us
+      - latency_p90_us
+      - latency_p99_us
+      - avg_latency_us
+      - active_conns
+      - tls_terminated
+      - upstreams
+    Node:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          pattern: ^[a-f0-9]{32}$
+        label:
+          type: string
+        scope:
+          type: string
+          enum:
+          - read
+          - manage
+        last_seen:
+          anyOf:
+          - type: integer
+            description: Unix time in seconds
+          - type: 'null'
+        revoked:
+          anyOf:
+          - type: integer
+            description: Unix time in seconds
+          - type: 'null'
+        state:
+          anyOf:
+          - $ref: '#/components/schemas/State'
+          - type: 'null'
+      required:
+      - id
+      - label
+      - scope
+      - last_seen
+      - revoked
+      - state
+    Nodes:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              id:
+                type: string
+                pattern: ^[a-f0-9]{32}$
+              label:
+                type: string
+              scope:
+                type: string
+                enum:
+                - read
+                - manage
+              last_seen:
+                anyOf:
+                - type: integer
+                  description: Unix time in seconds
+                - type: 'null'
+              revoked:
+                anyOf:
+                - type: integer
+                  description: Unix time in seconds
+                - type: 'null'
+            required:
+            - id
+            - label
+            - scope
+            - last_seen
+            - revoked
+          maxItems: 50
+        after:
+          anyOf:
+          - type: string
+          - type: 'null'
+      required:
+      - items
+      - after
+    Revoked:
+      type: object
+      additionalProperties: false
+      properties:
+        revoked:
+          type: boolean
+      required:
+      - revoked
+    Queued:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          pattern: ^[a-zA-Z0-9_-]{1,64}$
+      required:
+      - id
+    Empty:
+      type: object
+      additionalProperties: false
+      properties: {}
+      required: []
+  responses:
+    Failure:
+      description: See MANAGEMENT.md for status codes. The local legacy auth gate also returns plain text
+        on 401.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+        text/plain:
+          schema:
+            type: string

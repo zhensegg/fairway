@@ -1,0 +1,23 @@
+[Unit]
+Description=Zhensegg Fairway outbound Cloud agent
+After=network-online.target fairway.service
+Wants=network-online.target
+
+[Service]
+User=fairway-agent
+Group=fairway-agent
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/fairway/agent.py run
+StateDirectory=fairway-agent
+StateDirectoryMode=0700
+CapabilityBoundingSet=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+UMask=0077
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

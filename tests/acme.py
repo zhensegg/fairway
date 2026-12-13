@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import time
 import unittest
+import secrets
+import sys
 
 from live import BIN, app, request
 
@@ -152,6 +154,12 @@ upstream = "{name}"
                     pass
 
     def test_https(self):
+        self.fixture(self.exercise)
+
+    def test_managed_https(self):
+        self.fixture(self.managed_https)
+
+    def fixture(self, workflow):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -169,11 +177,40 @@ upstream = "{name}"
             self.addCleanup(server.server_close)
             self.addCleanup(server.shutdown)
         try:
-            self.exercise()
+            workflow()
         except Exception:
             for log in sorted(self.root.glob("*.log")):
                 print(log.name, log.read_text()[-2400:])
             raise
+
+    def managed_https(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
+        import agent
+        self.setup_ca()
+        self.configure([])
+        key = secrets.token_urlsafe(48)
+        config = self.conf.read_text().replace("[admin]", f'[admin]\ntoken="{key}"')
+        self.conf.write_text(config + f'\n[management.apps]\nweb={{port={self.backends["a.test"].server_port},health_path="/ready"}}\n')
+        self.start()
+        def api(change=None):
+            status, data = agent.local(self.admin, key, change)
+            self.assertEqual(status, 200, data)
+            return data
+        initial = api()
+        self.assertEqual(initial["certificates"], {})
+        plan = initial["plan"]
+        plan["sites"] = [dict(host="a.test", path="/", apps=["web"], strategy="round_robin", retries=0)]
+        api(dict(id="add", base=0, kind="apply", plan=plan))
+        serial = self.issued("a.test")
+        status = api()["certificates"]["a.test"]
+        self.assertEqual(status["status"], "active")
+        self.assertLess(status["renew_at"], status["expires"])
+        stop(self.proxy)
+        self.start()
+        self.assertEqual(self.visit("a.test"), serial)
+        api(dict(id="remove", base=1, kind="rollback", target=0))
+        self.assertEqual(api()["certificates"], {})
+        self.rejected("a.test", ["http/1.1"])
 
     def exercise(self):
         self.setup_ca()
