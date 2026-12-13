@@ -91,6 +91,7 @@ CSRF protections, access checks and audit which person requested a change.
 | --- | --- | --- |
 | Servers | GET /v1/nodes | Label, scope, revoked, last_seen. Page with after. |
 | Server | GET /v1/nodes/{node} | Current revision, apps, plan, TLS status and counters |
+| [Monitoring](MONITORING.md) | GET /v1/nodes/{node}/monitoring | Health by domain and prefix, traffic charts and incident history |
 | Validate | POST /v1/nodes/{node}/changes | kind validate with full candidate plan |
 | Publish | POST /v1/nodes/{node}/changes | kind apply, fresh id, observed base |
 | Progress | GET /v1/nodes/{node}/changes/{id} | Pending, expired or finished with receipt |

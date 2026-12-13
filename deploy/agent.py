@@ -50,8 +50,9 @@ def request(conn, method, path, key, payload=None):
         )
         conn.request(method, path, raw, headers)
         response = conn.getresponse()
-        data = response.read(524289)
-        if len(data) > 524288 or 300 <= response.status < 400:
+        limit = 4 * 1024 * 1024 if path == "/v1/state" else 524288
+        data = response.read(limit + 1)
+        if len(data) > limit or 300 <= response.status < 400:
             raise ProtocolError
         value = json.loads(data)
         if not isinstance(value, dict):

@@ -58,6 +58,7 @@ jobs:
           cargo build --locked --bins --features uring
           python3 tests/live.py
           python3 tests/management.py
+          python3 tests/monitor.py
           python3 tests/acme.py
           target/debug/fairway-uring check config.toml
           if [[ -e /proc/sys/kernel/io_uring_disabled && $(cat /proc/sys/kernel/io_uring_disabled) != 0 ]]; then
@@ -65,6 +66,7 @@ jobs:
           else
             FAIRWAY_BIN=target/debug/fairway-uring python3 tests/live.py
             FAIRWAY_BIN=target/debug/fairway-uring python3 tests/management.py
+            FAIRWAY_BIN=target/debug/fairway-uring python3 tests/monitor.py
             FAIRWAY_BIN=target/debug/fairway-uring python3 tests/acme.py
           fi
 

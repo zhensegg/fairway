@@ -104,6 +104,8 @@ esac
     assert (
         state["revision"] == 0 and state["automatic_https"] and state["apps"] == ["web"]
     )
+    monitor = api("nodes/" + nodes[0]["id"] + "/monitoring")
+    assert monitor["connection"] == "online" and monitor["summary"]["requests"] == 0
     identity = Path("/var/lib/fairway-agent/identity.json")
     assert identity.stat().st_mode & 0o777 == 0o600
     assert json.loads(identity.read_text())["owner"] == "alice"

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Zhensegg Fairway management
-  version: 1.0.0
+  version: 1.1.0
   description: Management v1. The default origin is the local reference Cloud service. Local operations
     override the server URL.
   license:
@@ -150,6 +150,40 @@ paths:
         schema:
           type: string
           pattern: ^[a-f0-9]{32}$
+  /v1/nodes/{node}/monitoring:
+    get:
+      operationId: monitorNode
+      summary: Read observed health, recent events and historical traffic
+      description: Choose the whole node or one configured host and path pair. Local health does not verify public DNS or reachability.
+      security:
+      - Panel: []
+      parameters:
+      - name: node
+        in: path
+        required: true
+        schema: {type: string, pattern: '^[a-f0-9]{32}$'}
+      - name: window
+        in: query
+        schema: {type: string, enum: [1h, 6h, 24h, 7d], default: 1h}
+      - name: host
+        in: query
+        description: Exact configured domain. Requires path.
+        schema: {type: string, maxLength: 254}
+      - name: path
+        in: query
+        description: Exact configured route prefix. Requires host.
+        schema: {type: string, maxLength: 256}
+      responses:
+        '200':
+          description: Snapshot and time series in ascending order
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Monitoring'
+        4XX:
+          $ref: '#/components/responses/Failure'
+        5XX:
+          $ref: '#/components/responses/Failure'
   /v1/nodes/{node}/changes:
     post:
       operationId: queueChange
@@ -782,10 +816,126 @@ components:
       - stats
       - certificates
       - automatic_https
+    CodeCounts:
+      type: object
+      additionalProperties: {type: integer, minimum: 0}
+    Counters:
+      type: object
+      required: [codes, proxy_codes, cancelled, latency_us, hist]
+      properties:
+        codes: {$ref: '#/components/schemas/CodeCounts'}
+        proxy_codes: {$ref: '#/components/schemas/CodeCounts'}
+        cancelled: {type: integer}
+        latency_us: {type: integer}
+        hist:
+          type: array
+          items: {type: integer, minimum: 0}
+          minItems: 32
+          maxItems: 32
+    Probe:
+      type: [object, 'null']
+      required: [at, latency_us, code, result]
+      properties:
+        at: {type: integer}
+        latency_us: {type: integer}
+        code: {type: [integer, 'null']}
+        result: {type: string, enum: [ok, timeout, http_error, unreachable]}
+    Traffic:
+      type: [object, 'null']
+      required: [requests, client_errors, server_errors, proxy_errors, app_errors, cancelled, observed_ms, rps, error_rate, avg_us, p50_us, p95_us, p99_us]
+      properties:
+        requests: {type: integer}
+        client_errors: {type: integer}
+        server_errors: {type: integer}
+        proxy_errors: {type: integer}
+        app_errors: {type: integer}
+        cancelled: {type: integer}
+        observed_ms: {type: integer}
+        rps: {type: [number, 'null']}
+        error_rate: {type: [number, 'null'], minimum: 0, maximum: 1}
+        avg_us: {type: [number, 'null']}
+        p50_us: {type: [integer, 'null']}
+        p95_us: {type: [integer, 'null']}
+        p99_us: {type: [integer, 'null']}
+        codes: {$ref: '#/components/schemas/CodeCounts'}
+        proxy_codes: {$ref: '#/components/schemas/CodeCounts'}
+    SiteHealth:
+      type: object
+      required: [host, path, status, reason, tls, certificate, recent, apps]
+      properties:
+        host: {type: string}
+        path: {type: string}
+        status: {type: string, enum: [up, degraded, down, pending, unknown]}
+        reason: {type: [string, 'null']}
+        tls: {type: string, enum: ['off', static, pending, active, renewing, expired]}
+        certificate:
+          type: [object, 'null']
+          properties:
+            status: {type: string}
+            expires: {type: [integer, 'null']}
+            renew_at: {type: [integer, 'null']}
+        recent: {$ref: '#/components/schemas/Traffic'}
+        apps:
+          type: array
+          items:
+            type: object
+            required: [id, eligible, probe]
+            properties:
+              id: {type: string}
+              eligible: {type: boolean}
+              probe: {$ref: '#/components/schemas/Probe'}
+    Monitoring:
+      type: object
+      required: [connection, last_seen, sampled_at, revision, gauges, sites, events, window, step, as_of, summary, series]
+      properties:
+        connection: {type: string, enum: [waiting, online, offline, proxy_unavailable, unsupported, revoked]}
+        last_seen: {type: [integer, 'null']}
+        sampled_at: {type: [integer, 'null']}
+        revision: {type: [integer, 'null']}
+        gauges:
+          type: [object, 'null']
+          properties:
+            uptime_secs: {type: integer}
+            active_conns: {type: integer}
+            in_flight: {type: integer}
+        sites:
+          type: array
+          items: {$ref: '#/components/schemas/SiteHealth'}
+        events:
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            required: [at, kind, value]
+            properties:
+              at: {type: integer}
+              kind: {type: string, enum: [health, tls, revision, restart, removed, gap, proxy_error, app_error]}
+              value: {type: string}
+              host: {type: string}
+              path: {type: string}
+        window: {type: string, enum: [1h, 6h, 24h, 7d]}
+        step: {type: integer, description: Seconds per chart bucket}
+        as_of: {type: integer}
+        summary: {$ref: '#/components/schemas/Traffic'}
+        series:
+          type: array
+          items:
+            type: object
+            required: [at, minutes, gap, traffic]
+            properties:
+              at: {type: integer}
+              minutes: {type: integer}
+              gap: {type: boolean}
+              traffic: {$ref: '#/components/schemas/Traffic'}
     Stats:
       type: object
       additionalProperties: false
       properties:
+        generation: {type: string}
+        elapsed_ms: {type: integer}
+        unmatched: {$ref: '#/components/schemas/Counters'}
+        cancelled_total: {type: integer}
+        latency_p95_us: {type: integer}
         uptime_secs:
           type: integer
           minimum: 0
@@ -824,6 +974,7 @@ components:
             type: object
             additionalProperties: false
             properties:
+              traffic: {$ref: '#/components/schemas/Counters'}
               name:
                 type: string
               strategy:
@@ -843,6 +994,7 @@ components:
                   type: object
                   additionalProperties: false
                   properties:
+                    probe: {$ref: '#/components/schemas/Probe'}
                     up:
                       type: boolean
                     healthy:

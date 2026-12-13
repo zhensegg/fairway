@@ -14,6 +14,11 @@ import ssl
 import time
 from urllib.parse import urlsplit, parse_qs
 
+if __package__:
+    from . import monitoring
+else:
+    import monitoring
+
 BUNDLE = "fairway-linux-x86_64.tar.gz"
 DIST = ("install.sh", BUNDLE)
 NODE = r"[a-f0-9]{32}"
@@ -60,6 +65,8 @@ def init(path):
                                          receipt TEXT, PRIMARY KEY(node,id));
         CREATE INDEX IF NOT EXISTS pending ON jobs(node,receipt,expires);
         """)
+        db.executescript(monitoring.SCHEMA)
+        monitoring.prune(db, int(time.time()))
 
 
 def issue_owner_key(path, owner):
@@ -125,6 +132,7 @@ def operate(db, method, path, query, key, body, command):
             state is None
             or (isinstance(state, dict) and type(state.get("revision")) is int)
         )
+        monitoring.ingest(db, node, state, now)
         if receipt is not None:
             check(isinstance(receipt, dict) and isinstance(receipt.get("id"), str))
             check(
@@ -192,13 +200,18 @@ def operate(db, method, path, query, key, body, command):
             after=rows[49]["id"] if len(rows) > 50 else None,
         )
 
-    match = re.fullmatch(f"/v1/nodes/({NODE})(?:/changes(?:/({JOB}))?)?", path)
+    match = re.fullmatch(
+        f"/v1/nodes/({NODE})(?:/monitoring|/changes(?:/({JOB}))?)?", path
+    )
     check(match, 404, "not_found")
     node, job_id = match.groups()
     row = db.execute(
         "SELECT * FROM nodes WHERE owner=? AND id=?", (owner, node)
     ).fetchone()
     check(row, 404, "not_found")
+    if path == f"/v1/nodes/{node}/monitoring":
+        check(method == "GET", 405, "method_not_allowed")
+        return 200, monitoring.report(db, row, query, now)
     if path == f"/v1/nodes/{node}":
         if method == "DELETE":
             db.execute(
@@ -339,7 +352,10 @@ class Handler(BaseHTTPRequestHandler):
                 and (
                     not url.query
                     or (
-                        (url.path == "/v1/nodes" or url.path.endswith("/changes"))
+                        (
+                            url.path == "/v1/nodes"
+                            or url.path.endswith(("/changes", "/monitoring"))
+                        )
                         and self.command == "GET"
                     )
                 )
@@ -378,7 +394,8 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 check(len(self.headers.get_all("Content-Length", [])) == 1)
                 size = int(self.headers["Content-Length"])
-                check(0 < size <= 524288, 413, "payload_too_large")
+                limit = 4 * 1024 * 1024 if url.path.endswith("/sync") else 524288
+                check(0 < size <= limit, 413, "payload_too_large")
                 body = json.loads(self.rfile.read(size))
                 check(isinstance(body, dict))
             with tx(self.server.db) as db:
@@ -421,6 +438,17 @@ def server(path, address, cert, key, origin=None, folder=None):
     context.load_cert_chain(cert, key)
 
     class Server(ThreadingHTTPServer):
+        next_prune = 0
+
+        def service_actions(self):
+            if time.monotonic() >= self.next_prune:
+                self.next_prune = time.monotonic() + 3600
+                try:
+                    with tx(self.db) as db:
+                        monitoring.prune(db, int(time.time()))
+                except sqlite3.Error:
+                    self.next_prune = time.monotonic() + 60
+
         def get_request(self):
             conn, peer = super().get_request()
             conn.settimeout(10)

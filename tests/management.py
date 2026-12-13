@@ -42,7 +42,7 @@ def change(id, base, *sites, kind="apply"):
     )
 
 
-class Node(unittest.TestCase):
+class Fixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -109,6 +109,82 @@ offline={{port={self.dead.getsockname()[1]},health_path="/ready"}}
     def local(self, cmd=None):
         return agent.local(self.admin, self.key, cmd)
 
+    def setup_cloud(self):
+        self.cert = self.root / "cloud.pem"
+        private = self.root / "cloud.key"
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-nodes",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-subj",
+                "/CN=localhost",
+                "-addext",
+                "subjectAltName=IP:127.0.0.1",
+                "-days",
+                "1",
+                "-keyout",
+                private,
+                "-out",
+                self.cert,
+            ],
+            capture_output=True,
+            check=True,
+        )
+        self.db = self.root / "panel.db"
+        self.dist = self.root / "dist"
+        subprocess.run(
+            ["sh", "deploy/package.sh", BIN.with_name("fairway"), self.dist],
+            cwd=ROOT,
+            check=True,
+        )
+        self.server = control.server(
+            self.db,
+            ("127.0.0.1", 0),
+            self.cert,
+            private,
+            "https://localhost",
+            self.dist,
+        )
+        self.origin = f"https://127.0.0.1:{self.server.server_port}"
+        self.server.install = control.release(self.origin, self.dist)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.alice = control.issue_owner_key(self.db, "alice")
+        self.bob = control.issue_owner_key(self.db, "bob")
+        self.folder = self.root / "node"
+        self.folder.mkdir()
+        (self.folder / "admin.token").write_text(self.key)
+
+    def api(self, path, body=None, key=None, method=None):
+        conn = http.client.HTTPSConnection(
+            "127.0.0.1",
+            self.server.server_port,
+            timeout=5,
+            context=ssl.create_default_context(cafile=self.cert),
+        )
+        return agent.request(
+            conn,
+            method or ("GET" if body is None else "POST"),
+            "/v1/" + path,
+            key or self.alice,
+            body,
+        )
+
+    def ticket(self, scope="manage"):
+        code, ticket = self.api("tokens", dict(label="vps", scope=scope))
+        self.assertEqual(code, 201)
+        self.assertNotIn(ticket["token"], ticket["install_command"])
+        return ticket["token"]
+
+
+class Node(Fixture):
     def test_api_guards(self):
         def raw(path, token=None, data=None, ctype="application/json", headers=None):
             h = {"Content-Type": ctype, **(headers or {})}
@@ -213,80 +289,6 @@ offline={{port={self.dead.getsockname()[1]},health_path="/ready"}}
             self.local(dict(id="down", base=4, kind="rollback", target=1))[1]["title"],
             "app_unhealthy",
         )
-
-    def setup_cloud(self):
-        self.cert = self.root / "cloud.pem"
-        private = self.root / "cloud.key"
-        subprocess.run(
-            [
-                "openssl",
-                "req",
-                "-x509",
-                "-nodes",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:prime256v1",
-                "-subj",
-                "/CN=localhost",
-                "-addext",
-                "subjectAltName=IP:127.0.0.1",
-                "-days",
-                "1",
-                "-keyout",
-                private,
-                "-out",
-                self.cert,
-            ],
-            capture_output=True,
-            check=True,
-        )
-        self.db = self.root / "panel.db"
-        self.dist = self.root / "dist"
-        subprocess.run(
-            ["sh", "deploy/package.sh", BIN.with_name("fairway"), self.dist],
-            cwd=ROOT,
-            check=True,
-        )
-        self.server = control.server(
-            self.db,
-            ("127.0.0.1", 0),
-            self.cert,
-            private,
-            "https://localhost",
-            self.dist,
-        )
-        self.origin = f"https://127.0.0.1:{self.server.server_port}"
-        self.server.install = control.release(self.origin, self.dist)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
-        self.alice = control.issue_owner_key(self.db, "alice")
-        self.bob = control.issue_owner_key(self.db, "bob")
-        self.folder = self.root / "node"
-        self.folder.mkdir()
-        (self.folder / "admin.token").write_text(self.key)
-
-    def api(self, path, body=None, key=None, method=None):
-        conn = http.client.HTTPSConnection(
-            "127.0.0.1",
-            self.server.server_port,
-            timeout=5,
-            context=ssl.create_default_context(cafile=self.cert),
-        )
-        return agent.request(
-            conn,
-            method or ("GET" if body is None else "POST"),
-            "/v1/" + path,
-            key or self.alice,
-            body,
-        )
-
-    def ticket(self, scope="manage"):
-        code, ticket = self.api("tokens", dict(label="vps", scope=scope))
-        self.assertEqual(code, 201)
-        self.assertNotIn(ticket["token"], ticket["install_command"])
-        return ticket["token"]
 
     def test_cloud(self):
         self.setup_cloud()
