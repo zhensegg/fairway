@@ -35,15 +35,34 @@ jobs:
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo test --locked
       - run: cargo test --locked --all-features
+      - name: Install pinned Pebble test CA and DNS server
+        run: |
+          mkdir -p "$RUNNER_TEMP/pebble"
+          cd "$RUNNER_TEMP/pebble"
+          for tool in pebble pebble-challtestsrv; do
+            curl --fail --location --silent --show-error --retry 3 -o "$tool.tar.gz" \
+              "https://github.com/letsencrypt/pebble/releases/download/v2.10.3/$tool-linux-amd64.tar.gz"
+          done
+          sha256sum --check <<'HASHES'
+          7e33cf3e426b67e9e647c44e8cc91683caa8ab331f7a99e5e27fcee291c4c7e2  pebble.tar.gz
+          00b2c5ef525cd8ad56cda898a7cac6169a10b0fd3f2a7456fe0cec92e7b36cb6  pebble-challtestsrv.tar.gz
+          HASHES
+          for tool in pebble pebble-challtestsrv; do
+            tar xzf "$tool.tar.gz" --strip-components=3
+            chmod +x "$tool"
+          done
+          echo "$RUNNER_TEMP/pebble" >> "$GITHUB_PATH"
       - name: Proxy integration tests
         run: |
           cargo build --locked --bins --features uring
           python3 tests/live.py
+          python3 tests/acme.py
           target/debug/fairway-uring check config.toml
           if [[ -e /proc/sys/kernel/io_uring_disabled && $(cat /proc/sys/kernel/io_uring_disabled) != 0 ]]; then
             echo "::warning::Runner restricts io_uring. Only the default engine ran live."
           else
             FAIRWAY_BIN=target/debug/fairway-uring python3 tests/live.py
+            FAIRWAY_BIN=target/debug/fairway-uring python3 tests/acme.py
           fi
 
   docker:
