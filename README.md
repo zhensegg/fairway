@@ -25,6 +25,7 @@ loopback. Keep the demo on a trusted network. The admin API controls reloads.
 
 ```sh
 cargo build --locked --release --bin fairway
+./target/release/fairway check config.toml
 ./target/release/fairway config.toml
 ```
 

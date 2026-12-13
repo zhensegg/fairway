@@ -32,7 +32,6 @@ impl AdminCtx {
     pub fn reload(&self) -> Result<(), String> {
         let _g = self.lock.lock().unwrap();
         let cfg = crate::config::Config::load(&self.config_path).map_err(|e| e.to_string())?;
-        cfg.validate().map_err(|e| e.to_string())?;
         let fresh = crate::core::build_snapshot(&cfg, self.workers, 0, self.tls_front.clone())?;
         self.snap.store(Arc::new(fresh));
         tracing::info!(target: "fairway", "config reloaded from {}", self.config_path);

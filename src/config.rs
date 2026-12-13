@@ -258,14 +258,38 @@ pub struct Tunnel {
     pub token: String,
 }
 
+fn valid_endpoint(value: &str) -> bool {
+    value.parse::<hyper::http::uri::Authority>().is_ok_and(|addr| {
+        !addr.host().is_empty() && addr.port_u16().is_some() && !value.contains('@')
+    })
+}
+
 impl Config {
+    /// Shared offline preflight for `check`, startup and live reload.
     pub fn load(path: &str) -> Result<Self, Box<dyn Error>> {
         let s = std::fs::read_to_string(path)?;
-        let cfg: Config = toml::from_str(&s)?;
+        // TOML's full error includes the source line, which can contain tokens.
+        let cfg: Config = toml::from_str(&s).map_err(|e| match e.span() {
+            Some(span) => {
+                let line = s.as_bytes()[..span.start]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count() + 1;
+                format!("invalid TOML or configuration value at line {line}")
+            }
+            None => "invalid TOML or configuration value".to_owned(),
+        })?;
+        cfg.validate()?;
         Ok(cfg)
     }
 
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        if self.listeners.http.addr.parse::<std::net::SocketAddr>().is_err() {
+            return Err("listeners.http.addr must be an IP address with a port".into());
+        }
+        if !valid_endpoint(&self.admin.addr) {
+            return Err("admin.addr must be a host with a port".into());
+        }
         if self.listeners.http.http3 && self.listeners.http.tls.is_none() && self.acme.is_none() {
             return Err("http3 = true requires listeners.http.tls or [acme] (QUIC always uses TLS 1.3)".into());
         }
@@ -294,9 +318,16 @@ impl Config {
                 .into());
             }
         }
+        let mut names = std::collections::HashSet::new();
         for u in &self.upstreams {
+            if !names.insert(&u.name) {
+                return Err(format!("duplicate upstream {:?}", u.name).into());
+            }
             if u.hosts.is_empty() {
                 return Err(format!("upstream {:?} has no hosts", u.name).into());
+            }
+            if u.hosts.iter().any(|host| !valid_endpoint(host)) {
+                return Err(format!("upstream {:?}: expected host:port", u.name).into());
             }
             if u.retries > 5 {
                 return Err(format!("upstream {:?}: retries > 5 is excessive", u.name).into());

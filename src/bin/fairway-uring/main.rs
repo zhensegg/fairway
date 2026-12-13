@@ -13,16 +13,16 @@ use fairway::lb::LbLocal;
 use proxy::Shared;
 
 fn main() {
-    let config_path = std::env::args().nth(1).unwrap_or_else(|| "config.toml".to_string());
-    if let Err(e) = run(config_path) {
+    if let Err(e) = run() {
         eprintln!("[fairway-uring] fatal: {e}");
         std::process::exit(1);
     }
 }
 
-fn run(config_path: String) -> Result<(), String> {
-    let cfg = fairway::config::Config::load(&config_path).map_err(|e| e.to_string())?;
-    cfg.validate().map_err(|e| e.to_string())?;
+fn run() -> Result<(), String> {
+    let Some((config_path, cfg)) = fairway::cli::startup(env!("CARGO_BIN_NAME"))? else {
+        return Ok(());
+    };
 
     rustls::crypto::ring::default_provider()
         .install_default()

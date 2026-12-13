@@ -53,9 +53,9 @@ fn pin_worker(i: usize) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config_path = std::env::args().nth(1).unwrap_or_else(|| "config.toml".to_string());
-    let cfg = fairway::config::Config::load(&config_path)?;
-    cfg.validate()?;
+    let Some((config_path, cfg)) = fairway::cli::startup(env!("CARGO_BIN_NAME"))? else {
+        return Ok(());
+    };
 
     let workers = if cfg.global.workers > 0 {
         cfg.global.workers

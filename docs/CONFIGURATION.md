@@ -1,6 +1,20 @@
 # Configuration
 
-Full example with every section. Defaults in parentheses.
+## Check a file before applying it
+
+Run `fairway check /etc/fairway/config.toml`, or `fairway check` to
+check `config.toml` in the working directory. `fairway-uring` accepts the
+same commands. A successful check exits with 0. Errors go to stderr with
+a nonzero exit code. Use `--version` to identify the installed binary.
+
+The check uses the same TOML loader and static validation as startup and
+reload. It checks the HTTP listen address, admin and upstream address
+formats, upstream names and route references. It does not bind sockets,
+resolve DNS, read certificates, contact a CA or probe applications.
+Check the candidate before replacing the current file, keep a backup
+and verify the actual route after reload.
+
+The examples below show the available sections.
 
 ## listeners
 
