@@ -86,6 +86,15 @@ pub async fn run(
     addr: SocketAddr,
     snap: SharedSnap,
     ctx: Arc<WorkerCtx>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), BoxError> {
+    run_on(std::net::UdpSocket::bind(addr)?, snap, ctx, shutdown).await
+}
+
+pub async fn run_on(
+    socket: std::net::UdpSocket,
+    snap: SharedSnap,
+    ctx: Arc<WorkerCtx>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), BoxError> {
     use quinn::crypto::rustls::QuicServerConfig;
@@ -102,7 +111,13 @@ pub async fn run(
     drop(snapshot);
 
     let qcfg = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(sc)?));
-    let endpoint = quinn::Endpoint::server(qcfg, addr)?;
+    let addr = socket.local_addr()?;
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(qcfg),
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )?;
     eprintln!("[fairway] http3 listening on udp://{addr} (h3)");
     loop {
         let incoming = tokio::select! {

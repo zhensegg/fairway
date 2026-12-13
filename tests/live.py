@@ -176,14 +176,28 @@ upstream="b"
         self.assertEqual(request(self.http, "/", "b.test"), (200, "B/"))
         self.assertEqual(request(self.http, "/", "other.test")[0], 404)
 
-    def test_static_tls_virtual_hosts(self):
+    def tls_config(self):
         cert, key = self.root / "cert.pem", self.root / "key.pem"
         subprocess.run(["openssl", "req", "-x509", "-nodes", "-newkey", "ec",
                         "-pkeyopt", "ec_paramgen_curve:prime256v1", "-subj", "/CN=a.test",
                         "-addext", "subjectAltName=DNS:a.test,DNS:b.test,DNS:unknown.test",
                         "-keyout", key, "-out", cert, "-days", "1"], check=True, capture_output=True)
         tls = f'tls = {{ cert = "{cert}", key = "{key}" }}\n'
-        self.conf.write_text(self.sites.replace("[admin]", tls + "[admin]"))
+        return cert, self.sites.replace("[admin]", tls + "[admin]")
+
+    @unittest.skipIf(BIN.name.endswith("-uring"), "HTTP/3 requires the default engine")
+    def test_busy_quic_port_preserves_backup(self):
+        _, config = self.tls_config()
+        self.backup.write_text(self.first)
+        with socket.socket(type=socket.SOCK_DGRAM) as busy:
+            busy.bind(("127.0.0.1", self.http))
+            self.conf.write_text(config.replace("[admin]", "http3=true\n[admin]"))
+            self.assertIn(b"HTTP/3 UDP", self.start(expect_failure=True))
+            self.assertEqual(self.backup.read_text(), self.first)
+
+    def test_static_tls_virtual_hosts(self):
+        cert, config = self.tls_config()
+        self.conf.write_text(config)
         self.start()
         versions = ["1.1"] if BIN.name.endswith("-uring") else ["1.1", "2"]
         for version in versions:

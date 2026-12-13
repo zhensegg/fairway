@@ -80,8 +80,10 @@ threads and pools are untouched. SIGHUP or `POST /reload` on the admin listener.
 The optional Unix `takeover` feature passes listening descriptors over
 `/tmp/fairway-takeover-<port>` to a process started with
 `FAIRWAY_TAKEOVER_SOCK=<path>`. This is experimental. The parent signals
-handoff before confirming child readiness. In-flight connections and QUIC
-sessions are not guaranteed to survive.
+handoff before confirming child readiness. In-flight connections may drop.
+The takeover protocol does not transfer the HTTP/3 socket. Use a regular
+restart for HTTP/3 upgrades. A busy QUIC port aborts startup before the
+parent drains or the last-good file changes.
 
 ## io_uring engine (`fairway-uring`)
 

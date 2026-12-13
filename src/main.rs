@@ -84,6 +84,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ---- listeners: bind (or take over) everything up front ----
     // Canonical FD order for hot upgrade:
     //   [http x workers][admin][sni x M][udp x K]
+    // QUIC is not part of the takeover protocol. Reserve the port before
+    // asking a running parent to drain or promoting the new configuration.
+    let quic_socket = if cfg.listeners.http.http3 {
+        let addr: std::net::SocketAddr = cfg.listeners.http.addr.parse()?;
+        Some(std::net::UdpSocket::bind(addr).map_err(|e| format!("HTTP/3 UDP {addr}: {e}"))?)
+    } else {
+        None
+    };
     #[cfg(all(unix, feature = "takeover"))]
     let takeover_path_env = std::env::var("FAIRWAY_TAKEOVER_SOCK")
         .or_else(|_| std::env::var("HYO_TAKEOVER_SOCK"))
@@ -260,10 +268,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // HTTP/3 (QUIC) frontend on its own runtime thread.
-    if cfg.listeners.http.http3 {
+    if let Some(socket) = quic_socket {
         let snap = snap_shared.clone();
         let shutdown = shutdown_rx.clone();
-        let addr: std::net::SocketAddr = cfg.listeners.http.addr.parse()?;
         #[cfg(feature = "pin_workers")]
         pin_worker(workers);
         handles.push(std::thread::spawn(move || {
@@ -280,7 +287,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )),
             });
             if let Err(e) = rt.block_on(async move {
-                fairway::http3::run(addr, ctx.snap.clone(), ctx, shutdown).await
+                fairway::http3::run_on(socket, ctx.snap.clone(), ctx, shutdown).await
             }) {
                 eprintln!("[fairway] http3 error: {e}");
             }
