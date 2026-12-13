@@ -94,13 +94,6 @@ impl Store {
 
     fn replace(&self, bytes: &[u8]) -> io::Result<()> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let mut name = self.backup.as_os_str().to_owned();
-        name.push(format!(
-            ".tmp.{}.{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let tmp = PathBuf::from(name);
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -108,7 +101,21 @@ impl Store {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&tmp)?;
+        // A killed container may leave a temporary file and restart with the same PID.
+        let (tmp, mut file) = loop {
+            let mut name = self.backup.as_os_str().to_owned();
+            name.push(format!(
+                ".tmp.{}.{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let tmp = PathBuf::from(name);
+            match options.open(&tmp) {
+                Ok(file) => break (tmp, file),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
         let result = (|| {
             file.write_all(bytes)?;
             file.sync_all()?;

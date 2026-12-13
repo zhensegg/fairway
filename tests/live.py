@@ -276,6 +276,44 @@ upstream="b"
             self.start(expect_failure=True)
         self.assertEqual(self.backup.read_text(), self.first)
 
+    def test_interrupted_backup_does_not_block_pid_reuse(self):
+        self.start()
+        # A previous container with PID 1 could have died before atomic rename.
+        leftover = self.root / f"proxy.toml.last-good.tmp.{self.proc.pid}.1"
+        leftover.write_text("partial")
+        self.conf.write_text(self.next)
+        self.assertEqual(self.reload(), 200)
+        self.assertEqual(self.backup.read_text(), self.next)
+        self.assertEqual(leftover.read_text(), "partial")
+
+    def test_traffic_during_reloads(self):
+        self.conf.write_text(self.sites)
+        self.start()
+
+        def traffic(host, expected):
+            for _ in range(50):
+                self.assertEqual(request(self.http, "/", host), expected)
+
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            tasks = [pool.submit(traffic, host, expected) for host, expected in [
+                ("a.test", (200, "A/")), ("b.test", (200, "B/")),
+                ("unknown.test", (404, "no route")), ("A.TEST:80", (200, "A/"))]]
+            for i in range(20):
+                api = "a" if i % 4 < 2 else "b"
+                candidate = self.sites.replace('path="/api"\nupstream="b"', f'path="/api"\nupstream="{api}"')
+                if i % 2:
+                    self.conf.write_text(candidate + "[invalid")
+                    self.assertEqual(self.reload(), 500)
+                else:
+                    self.conf.write_text(candidate)
+                    self.assertEqual(self.reload(), 200)
+                    accepted = candidate
+                    expected_api = (200, api.upper() + "/api")
+                self.assertEqual(self.backup.read_text(), accepted)
+                self.assertEqual(request(self.http, "/api", "a.test"), expected_api)
+            for task in tasks:
+                task.result()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
