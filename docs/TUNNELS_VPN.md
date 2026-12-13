@@ -1,6 +1,6 @@
 # Tunnels & VPN
 
-hyo is not just an HTTP proxy. Three primitives turn it into a general
+Zhensegg Fairway supports HTTP and three other ways to build a general
 edge gateway — all coexisting on one box, one config.
 
 ## 1. SNI router (TLS passthrough)

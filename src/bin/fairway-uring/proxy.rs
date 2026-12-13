@@ -11,7 +11,7 @@ use monoio::io::{AsyncReadRent, AsyncWriteRent, AsyncWriteRentExt, Split, Splita
 use monoio::net::TcpStream;
 use monoio_rustls::{TlsAcceptor as MonoAcceptor, TlsConnector as MonoConnector};
 
-use hyo::lb::{Host, LbLocal};
+use fairway::lb::{Host, LbLocal};
 
 fn nc() -> std::io::Error {
     std::io::Error::from(std::io::ErrorKind::NotConnected)
@@ -21,7 +21,7 @@ const MAX_HEAD: usize = 64 * 1024;
 const BUF_CHUNK: usize = 16 * 1024;
 
 pub struct Shared {
-    pub snap: hyo::core::SharedSnap,
+    pub snap: fairway::core::SharedSnap,
     pub shard_idx: usize,
     pub shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub lb: LbLocal,
@@ -35,7 +35,7 @@ pub struct Shared {
 #[derive(Default)]
 pub struct TlsCache {
     gen: usize,
-    pin: Option<Arc<hyo::core::Core>>,
+    pin: Option<Arc<fairway::core::Core>>,
     /// Server config with ALPN narrowed to http/1.1 (no h2 codec on uring).
     server: Option<Arc<rustls::ServerConfig>>,
     clients: HashMap<usize, Arc<MonoConnector>>,
@@ -64,7 +64,7 @@ impl Shared {
                         cache.clients.insert(up.idx, Arc::new(c));
                     }
                     Err(e) => {
-                        tracing::error!(target: "hyo", "upstream {}: tls disabled: {e}", up.name);
+                        tracing::error!(target: "fairway", "upstream {}: tls disabled: {e}", up.name);
                     }
                 }
             }
@@ -586,7 +586,7 @@ async fn forward_once(
 }
 
 async fn forward_inner(
-    snap: &Arc<hyo::core::Snapshot>,
+    snap: &Arc<fairway::core::Snapshot>,
     sh: &Rc<Shared>,
     req: &ReqHead,
     remote_ip: &str,
@@ -627,7 +627,7 @@ async fn exchange(
     sh: &Rc<Shared>,
     req: &ReqHead,
     remote_ip: &str,
-    up: &Arc<hyo::lb::Upstream>,
+    up: &Arc<fairway::lb::Upstream>,
     host: &std::sync::Arc<Host>,
     down: &mut Conn<SrvIo>,
 ) -> std::io::Result<bool> {
@@ -917,7 +917,7 @@ pub async fn accept_loop(listener: monoio::net::TcpListener, shared: Rc<Shared>)
                         match acceptor.accept(s).await {
                             Ok(t) => Conn::<SrvIo>::from_tls(t),
                             Err(e) => {
-                                tracing::debug!(target: "hyo", "tls handshake failed: {e}");
+                                tracing::debug!(target: "fairway", "tls handshake failed: {e}");
                                 return;
                             }
                         }

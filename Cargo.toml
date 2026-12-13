@@ -1,8 +1,10 @@
 [package]
-name = "hyo"
+name = "fairway"
 version = "0.2.0"
 edition = "2021"
-description = "Thread-per-core high-throughput HTTP reverse proxy in Rust (Envoy-inspired)"
+description = "Zhensegg Fairway, a thread-per-core reverse proxy and L4 gateway"
+default-run = "fairway"
+repository = "https://github.com/zhensegg/harbor"
 
 [dependencies]
 arc-swap = "1"
@@ -41,12 +43,12 @@ takeover = ["dep:passfd"]
 pin_workers = ["dep:core_affinity"]
 
 [[bin]]
-name = "hyo"
+name = "fairway"
 path = "src/main.rs"
 
 [[bin]]
-name = "hyo-uring"
-path = "src/bin/hyo-uring/main.rs"
+name = "fairway-uring"
+path = "src/bin/fairway-uring/main.rs"
 required-features = ["uring"]
 
 [profile.release]

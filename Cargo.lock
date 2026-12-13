@@ -309,6 +309,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "fairway"
+version = "0.2.0"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "core_affinity",
+ "h3",
+ "h3-quinn",
+ "http-body-util",
+ "httparse",
+ "hyper",
+ "hyper-util",
+ "instant-acme",
+ "monoio",
+ "monoio-rustls",
+ "passfd",
+ "quinn",
+ "rcgen 0.13.2",
+ "ring",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "sha2",
+ "socket2 0.6.5",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "fastbloom"
 version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -581,40 +615,6 @@ name = "httpdate"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
-
-[[package]]
-name = "hyo"
-version = "0.2.0"
-dependencies = [
- "arc-swap",
- "bytes",
- "core_affinity",
- "h3",
- "h3-quinn",
- "http-body-util",
- "httparse",
- "hyper",
- "hyper-util",
- "instant-acme",
- "monoio",
- "monoio-rustls",
- "passfd",
- "quinn",
- "rcgen 0.13.2",
- "ring",
- "rustls",
- "rustls-native-certs",
- "rustls-pemfile",
- "serde",
- "serde_json",
- "sha2",
- "socket2 0.6.5",
- "tokio",
- "tokio-rustls",
- "toml",
- "tracing",
- "tracing-subscriber",
-]
 
 [[package]]
 name = "hyper"

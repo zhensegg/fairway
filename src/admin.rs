@@ -35,7 +35,7 @@ impl AdminCtx {
         cfg.validate().map_err(|e| e.to_string())?;
         let fresh = crate::core::build_snapshot(&cfg, self.workers, 0, self.tls_front.clone())?;
         self.snap.store(Arc::new(fresh));
-        tracing::info!(target: "hyo", "config reloaded from {}", self.config_path);
+        tracing::info!(target: "fairway", "config reloaded from {}", self.config_path);
         Ok(())
     }
 }
@@ -47,7 +47,7 @@ pub async fn run_admin(
 ) -> Result<(), BoxError> {
     let addr = ctx.snap.load().core.admin_addr.clone();
     let tcp = TcpListener::from_std(std_listener)?;
-    eprintln!("[hyo] admin listening on http://{addr} (GET /stats /healthz /upstreams /metrics, POST /reload)");
+    eprintln!("[fairway] admin listening on http://{addr} (GET /stats /healthz /upstreams /metrics, POST /reload)");
     loop {
         let stream = tokio::select! {
             _ = shutdown.changed() => break,
@@ -208,18 +208,18 @@ fn render_prometheus(core: &Core, registry: &Registry) -> String {
     let mut s = String::with_capacity(4096);
 
     let total = registry.total_requests();
-    writeln!(s, "# TYPE hyo_requests_total counter").unwrap();
-    writeln!(s, "hyo_requests_total {total}").unwrap();
-    writeln!(s, "# TYPE hyo_errors_total counter").unwrap();
-    writeln!(s, "hyo_errors_total {}", registry.total_errors()).unwrap();
-    writeln!(s, "# TYPE hyo_in_flight gauge").unwrap();
-    writeln!(s, "hyo_in_flight {}", registry.total_in_flight()).unwrap();
-    writeln!(s, "# TYPE hyo_active_conns gauge").unwrap();
-    writeln!(s, "hyo_active_conns {}", ACTIVE_CONNS.load(Relaxed)).unwrap();
-    writeln!(s, "# TYPE hyo_uptime_seconds gauge").unwrap();
+    writeln!(s, "# TYPE fairway_requests_total counter").unwrap();
+    writeln!(s, "fairway_requests_total {total}").unwrap();
+    writeln!(s, "# TYPE fairway_errors_total counter").unwrap();
+    writeln!(s, "fairway_errors_total {}", registry.total_errors()).unwrap();
+    writeln!(s, "# TYPE fairway_in_flight gauge").unwrap();
+    writeln!(s, "fairway_in_flight {}", registry.total_in_flight()).unwrap();
+    writeln!(s, "# TYPE fairway_active_conns gauge").unwrap();
+    writeln!(s, "fairway_active_conns {}", ACTIVE_CONNS.load(Relaxed)).unwrap();
+    writeln!(s, "# TYPE fairway_uptime_seconds gauge").unwrap();
     writeln!(
         s,
-        "hyo_uptime_seconds {}",
+        "fairway_uptime_seconds {}",
         core.started.elapsed().as_secs()
     )
     .unwrap();
@@ -227,19 +227,19 @@ fn render_prometheus(core: &Core, registry: &Registry) -> String {
     // Latency histogram (cumulative over power-of-two microsecond buckets).
     let hist = registry.merged_hist();
     let count: u64 = hist.iter().sum();
-    writeln!(s, "# TYPE hyo_request_duration_seconds histogram").unwrap();
+    writeln!(s, "# TYPE fairway_request_duration_seconds histogram").unwrap();
     let mut cum = 0u64;
     let mut sum_us: u128 = 0;
     for (b, c) in hist.iter().enumerate() {
         cum += c;
         let upper_s = (1u128 << b.min(62)) as f64 / 1_000_000.0;
-        writeln!(s, "hyo_request_duration_seconds_bucket{{le=\"{upper_s:.6}\"}} {cum}").unwrap();
+        writeln!(s, "fairway_request_duration_seconds_bucket{{le=\"{upper_s:.6}\"}} {cum}").unwrap();
         let mid = ((1u64 << b) / 2).max(1);
         sum_us += (*c as u128) * mid as u128;
     }
-    writeln!(s, "hyo_request_duration_seconds_bucket{{le=\"+Inf\"}} {count}").unwrap();
-    writeln!(s, "hyo_request_duration_seconds_sum {}", sum_us as f64 / 1_000_000.0).unwrap();
-    writeln!(s, "hyo_request_duration_seconds_count {count}").unwrap();
+    writeln!(s, "fairway_request_duration_seconds_bucket{{le=\"+Inf\"}} {count}").unwrap();
+    writeln!(s, "fairway_request_duration_seconds_sum {}", sum_us as f64 / 1_000_000.0).unwrap();
+    writeln!(s, "fairway_request_duration_seconds_count {count}").unwrap();
 
     for u in &core.upstreams {
         for (hi, h) in u.hosts.iter().enumerate() {
@@ -250,16 +250,16 @@ fn render_prometheus(core: &Core, registry: &Registry) -> String {
                 active += shard.host_active[u.idx][hi].load(Relaxed);
                 requests += shard.host_requests[u.idx][hi].load(Relaxed);
             }
-            writeln!(s, "# TYPE hyo_host_up gauge").unwrap();
-            writeln!(s, "hyo_host_up{tag} {}", u8::from(h.is_up())).unwrap();
-            writeln!(s, "# TYPE hyo_host_healthy gauge").unwrap();
-            writeln!(s, "hyo_host_healthy{tag} {}", u8::from(h.is_healthy())).unwrap();
-            writeln!(s, "# TYPE hyo_host_active gauge").unwrap();
-            writeln!(s, "hyo_host_active{tag} {active}").unwrap();
-            writeln!(s, "# TYPE hyo_host_requests_total counter").unwrap();
-            writeln!(s, "hyo_host_requests_total{tag} {requests}").unwrap();
-            writeln!(s, "# TYPE hyo_host_errors_total counter").unwrap();
-            writeln!(s, "hyo_host_errors_total{tag} {}", h.errors.load(Relaxed)).unwrap();
+            writeln!(s, "# TYPE fairway_host_up gauge").unwrap();
+            writeln!(s, "fairway_host_up{tag} {}", u8::from(h.is_up())).unwrap();
+            writeln!(s, "# TYPE fairway_host_healthy gauge").unwrap();
+            writeln!(s, "fairway_host_healthy{tag} {}", u8::from(h.is_healthy())).unwrap();
+            writeln!(s, "# TYPE fairway_host_active gauge").unwrap();
+            writeln!(s, "fairway_host_active{tag} {active}").unwrap();
+            writeln!(s, "# TYPE fairway_host_requests_total counter").unwrap();
+            writeln!(s, "fairway_host_requests_total{tag} {requests}").unwrap();
+            writeln!(s, "# TYPE fairway_host_errors_total counter").unwrap();
+            writeln!(s, "fairway_host_errors_total{tag} {}", h.errors.load(Relaxed)).unwrap();
         }
     }
 

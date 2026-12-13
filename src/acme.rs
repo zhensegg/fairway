@@ -35,9 +35,9 @@ pub async fn manage(
 
     loop {
         match issue_once(&cfg, &dir_url, resolver.clone()).await {
-            Ok(()) => tracing::info!(target: "hyo", "acme: certificate ready for {:?}", cfg.domains),
+            Ok(()) => tracing::info!(target: "fairway", "acme: certificate ready for {:?}", cfg.domains),
             Err(e) => {
-                tracing::error!(target: "hyo", "acme: issuance failed: {e}");
+                tracing::error!(target: "fairway", "acme: issuance failed: {e}");
                 tokio::select! {
                     _ = shutdown.changed() => break,
                     _ = tokio::time::sleep(Duration::from_secs(600)) => continue,
@@ -73,7 +73,7 @@ async fn issue_once(
             key_path.to_string_lossy().as_ref(),
         )?;
         resolver.set_active(ck);
-        tracing::info!(target: "hyo", "acme: loaded cached certificate from {}", domain_dir.display());
+        tracing::info!(target: "fairway", "acme: loaded cached certificate from {}", domain_dir.display());
         return Ok(());
     }
 

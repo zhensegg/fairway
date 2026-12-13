@@ -103,7 +103,7 @@ pub async fn run(
 
     let qcfg = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(sc)?));
     let endpoint = quinn::Endpoint::server(qcfg, addr)?;
-    eprintln!("[hyo] http3 listening on udp://{addr} (h3)");
+    eprintln!("[fairway] http3 listening on udp://{addr} (h3)");
     loop {
         let incoming = tokio::select! {
             _ = shutdown.changed() => { endpoint.close(0u32.into(), b"shutdown"); break; }
@@ -116,7 +116,7 @@ pub async fn run(
         let conn = match incoming.await {
             Ok(c) => c,
             Err(e) => {
-                tracing::debug!(target: "hyo", "h3 connect failed: {e}");
+                tracing::debug!(target: "fairway", "h3 connect failed: {e}");
                 continue;
             }
         };
@@ -126,7 +126,7 @@ pub async fn run(
                 match h3::server::Connection::new(h3_quinn::Connection::new(conn)).await {
                     Ok(c) => c,
                     Err(e) => {
-                        tracing::debug!(target: "hyo", "h3 handshake failed: {e}");
+                        tracing::debug!(target: "fairway", "h3 handshake failed: {e}");
                         return;
                     }
                 };
@@ -140,18 +140,18 @@ pub async fn run(
                                     if let Err(e) =
                                         handle_h3_request(ctx, remote, req, stream).await
                                     {
-                                        tracing::debug!(target: "hyo", "h3 request failed: {e}");
+                                        tracing::debug!(target: "fairway", "h3 request failed: {e}");
                                     }
                                 }
                                 Err(e) => {
-                                    tracing::debug!(target: "hyo", "h3 resolve failed: {e}");
+                                    tracing::debug!(target: "fairway", "h3 resolve failed: {e}");
                                 }
                             }
                         });
                     }
                     Ok(None) => break,
                     Err(e) => {
-                        tracing::debug!(target: "hyo", "h3 accept error: {e}");
+                        tracing::debug!(target: "fairway", "h3 accept error: {e}");
                         break;
                     }
                 }

@@ -6,29 +6,30 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use hyo::admin::AdminCtx;
-use hyo::core;
-use hyo::lb::LbLocal;
+use fairway::admin::AdminCtx;
+use fairway::core;
+use fairway::lb::LbLocal;
 
 use proxy::Shared;
 
 fn main() {
     let config_path = std::env::args().nth(1).unwrap_or_else(|| "config.toml".to_string());
     if let Err(e) = run(config_path) {
-        eprintln!("[hyo-uring] fatal: {e}");
+        eprintln!("[fairway-uring] fatal: {e}");
         std::process::exit(1);
     }
 }
 
 fn run(config_path: String) -> Result<(), String> {
-    let cfg = hyo::config::Config::load(&config_path).map_err(|e| e.to_string())?;
+    let cfg = fairway::config::Config::load(&config_path).map_err(|e| e.to_string())?;
     cfg.validate().map_err(|e| e.to_string())?;
 
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|e| format!("crypto provider: {e:?}"))?;
 
-    let workers = std::env::var("HYO_WORKERS")
+    let workers = std::env::var("FAIRWAY_WORKERS")
+        .or_else(|_| std::env::var("HYO_WORKERS"))
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|v| *v > 0)
@@ -48,8 +49,8 @@ fn run(config_path: String) -> Result<(), String> {
     // TLS frontend for the shared resolver (static or ACME-managed).
     let tls_front = match &cfg.acme {
         Some(ac) => {
-            let f = hyo::tlsfront::dynamic_frontend()?;
-            handles.push(hyo::acme::spawn_manager(
+            let f = fairway::tlsfront::dynamic_frontend()?;
+            handles.push(fairway::acme::spawn_manager(
                 ac.clone(),
                 f.resolver.clone(),
                 shutdown_rx.clone(),
@@ -57,7 +58,7 @@ fn run(config_path: String) -> Result<(), String> {
             Some(f)
         }
         None => match &cfg.listeners.http.tls {
-            Some(t) => Some(hyo::tlsfront::static_frontend(&t.cert, &t.key)?),
+            Some(t) => Some(fairway::tlsfront::static_frontend(&t.cert, &t.key)?),
             None => None,
         },
     };
@@ -66,7 +67,7 @@ fn run(config_path: String) -> Result<(), String> {
     let snap_shared: core::SharedSnap = Arc::new(ArcSwap::from_pointee(snapshot));
 
     eprintln!(
-        "[hyo-uring] config: {} upstream(s), {} route(s), {} worker thread(s) (monoio/io_uring)",
+        "[fairway-uring] config: {} upstream(s), {} route(s), {} worker thread(s) (monoio/io_uring)",
         snap_shared.load().core.upstreams.len(),
         cfg.routes.len(),
         workers
@@ -98,7 +99,7 @@ fn run(config_path: String) -> Result<(), String> {
                 .enable_all()
                 .build()
                 .expect("health runtime");
-            rt.block_on(async move { hyo::health::run(snap, shutdown).await });
+            rt.block_on(async move { fairway::health::run(snap, shutdown).await });
         });
     }
 
@@ -123,9 +124,9 @@ fn run(config_path: String) -> Result<(), String> {
                 .build()
                 .expect("admin runtime");
             if let Err(e) =
-                rt.block_on(async move { hyo::admin::run_admin(admin_ctx, admin_std_listener, shutdown).await })
+                rt.block_on(async move { fairway::admin::run_admin(admin_ctx, admin_std_listener, shutdown).await })
             {
-                eprintln!("[hyo-uring] admin error: {e}");
+                eprintln!("[fairway-uring] admin error: {e}");
             }
         });
     }
@@ -153,7 +154,7 @@ fn run(config_path: String) -> Result<(), String> {
                     };
                 while sig.recv().await.is_some() {
                     if let Err(e) = admin_ctx.reload() {
-                        eprintln!("[hyo-uring] SIGHUP reload failed: {e}");
+                        eprintln!("[fairway-uring] SIGHUP reload failed: {e}");
                     }
                 }
             });
@@ -201,7 +202,7 @@ fn run(config_path: String) -> Result<(), String> {
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = &shared;
-                eprintln!("[hyo-uring] requires linux/io_uring");
+                eprintln!("[fairway-uring] requires linux/io_uring");
                 return;
             }
             #[cfg(target_os = "linux")]
@@ -213,7 +214,7 @@ fn run(config_path: String) -> Result<(), String> {
                     Ok(rt) => rt,
                     Err(e) => {
                         eprintln!(
-                            "[hyo-uring] worker {i}: io_uring unavailable ({e}); \
+                            "[fairway-uring] worker {i}: io_uring unavailable ({e}); \
                              run container with seccomp=unconfined"
                         );
                         return;
@@ -222,12 +223,12 @@ fn run(config_path: String) -> Result<(), String> {
                 let addr = l.local_addr().map(|a| a.to_string()).unwrap_or_default();
                 let res = rt.block_on(async move {
                     let listener = monoio::net::TcpListener::from_std(l)?;
-                    eprintln!("[hyo-uring] worker {i} listening on {addr}");
+                    eprintln!("[fairway-uring] worker {i} listening on {addr}");
                     proxy::accept_loop(listener, shared).await;
                     Ok::<(), std::io::Error>(())
                 });
                 if let Err(e) = res {
-                    eprintln!("[hyo-uring] worker {i} error: {e}");
+                    eprintln!("[fairway-uring] worker {i} error: {e}");
                 }
             }
         }));

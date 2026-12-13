@@ -1,6 +1,6 @@
 //! Hot upgrade: hand listening sockets to a new process over a unix socket.
 //!
-//! Protocol: the new instance is started with HYO_TAKEOVER_SOCK=<path> set;
+//! Protocol: the new instance is started with FAIRWAY_TAKEOVER_SOCK=<path> set;
 //! it connects to the socket, writes one HELLO byte, and receives FDs in a
 //! fixed order: [http workers..][admin][sni listeners..][udp relays..].
 //! After the child acks (READY byte) the old process drains and exits.
@@ -22,7 +22,7 @@ pub const READY: u8 = b'R';
 /// Deterministic takeover socket path for a given HTTP bind address.
 pub fn sock_path(http_addr: &str) -> String {
     let port = http_addr.rsplit(':').next().unwrap_or("0");
-    format!("/tmp/hyo-takeover-{port}")
+    format!("/tmp/fairway-takeover-{port}")
 }
 
 /// Parent side: serve the takeover socket; on child handshake, send every
@@ -35,7 +35,7 @@ pub async fn serve_takeover(
 ) -> std::io::Result<()> {
     let _ = std::fs::remove_file(&path);
     let l = tokio::net::UnixListener::bind(&path)?;
-    eprintln!("[hyo] takeover socket at {path} (start new binary to upgrade)");
+    eprintln!("[fairway] takeover socket at {path} (start new binary to upgrade)");
     loop {
         let (conn, _) = tokio::select! {
             _ = shutdown_rx.changed() => break,
@@ -66,7 +66,7 @@ pub async fn serve_takeover(
             let _ = s.flush();
             // Handoff complete: drain and exit.
             drop(rx);
-            tracing::info!(target: "hyo", "hot upgrade: listeners handed over, draining");
+            tracing::info!(target: "fairway", "hot upgrade: listeners handed over, draining");
             let _ = tx.send(true);
         });
     }

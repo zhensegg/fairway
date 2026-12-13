@@ -7,18 +7,18 @@ RUN cargo build --release --features "takeover pin_workers" \
 FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
- && useradd -r -u 10001 hyo
-COPY --from=build /src/target/release/hyo /usr/local/bin/hyo
-COPY --from=build /src/target/release/examples/upstream /usr/local/bin/hyo-upstream
-COPY --from=build /src/target/release/examples/fast_upstream /usr/local/bin/hyo-fast-upstream
-COPY config-docker.toml /etc/hyo/config.toml
+ && useradd -r -u 10001 fairway
+COPY --from=build /src/target/release/fairway /usr/local/bin/fairway
+COPY --from=build /src/target/release/examples/upstream /usr/local/bin/fairway-upstream
+COPY --from=build /src/target/release/examples/fast_upstream /usr/local/bin/fairway-fast-upstream
+COPY config-docker.toml /etc/fairway/config.toml
 COPY bench/entrypoint.sh /usr/local/bin/entrypoint
 RUN chmod +x /usr/local/bin/entrypoint
-# bench assets (ROLE=proxy + CONFIG=/etc/hyo/bench.toml, or ROLE=backend)
-COPY bench/bench.toml /etc/hyo/bench.toml
+# bench assets (ROLE=proxy + CONFIG=/etc/fairway/bench.toml, or ROLE=backend)
+COPY bench/bench.toml /etc/fairway/bench.toml
 
-USER hyo
-ENV CONFIG=/etc/hyo/config.toml ROLE=proxy
+USER fairway
+ENV CONFIG=/etc/fairway/config.toml ROLE=proxy
 EXPOSE 8080 9999 9003
 HEALTHCHECK --interval=10s --timeout=2s --start-period=3s --retries=3 \
   CMD curl -fsS http://127.0.0.1:9999/healthz || exit 1

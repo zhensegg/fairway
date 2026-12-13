@@ -36,25 +36,25 @@ fn parse_client_hello_sni(buf: &[u8]) -> Option<String> {
     let mut p = 2usize; // client version
     p += 32; // random
     if p >= hs.len() {
-        tracing::debug!(target: "hyo", "sni-parse stop: eof before sid");
+        tracing::debug!(target: "fairway", "sni-parse stop: eof before sid");
         return None;
     }
     let sid = hs[p] as usize;
     p += 1 + sid;
     if p + 2 > hs.len() {
-        tracing::debug!(target: "hyo", "sni-parse stop: eof before ciphers");
+        tracing::debug!(target: "fairway", "sni-parse stop: eof before ciphers");
         return None;
     }
     let cs = u16::from_be_bytes([hs[p], hs[p + 1]]) as usize;
     p += 2 + cs;
     if p >= hs.len() {
-        tracing::debug!(target: "hyo", "sni-parse stop: eof before comp");
+        tracing::debug!(target: "fairway", "sni-parse stop: eof before comp");
         return None;
     }
     let comp = hs[p] as usize;
     p += 1 + comp;
     if p + 2 > hs.len() {
-        tracing::debug!(target: "hyo", "sni-parse stop: eof before ext");
+        tracing::debug!(target: "fairway", "sni-parse stop: eof before ext");
         return None;
     }
     let ext_total = u16::from_be_bytes([hs[p], hs[p + 1]]) as usize;
@@ -110,7 +110,7 @@ pub async fn run_sni(
     snap: SharedSnap,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), BoxError> {
-    eprintln!("[hyo] sni listening on tcp://{bind_addr} (passthrough)");
+    eprintln!("[fairway] sni listening on tcp://{bind_addr} (passthrough)");
     loop {
         let stream = tokio::select! {
             _ = shutdown.changed() => break,
@@ -159,7 +159,7 @@ async fn handle_sni(snap: SharedSnap, bind_addr: String, mut down: TcpStream) ->
         None => None,
     };
     let Some(target) = target else {
-        tracing::debug!(target: "hyo", "sni {}: no route (sni={:?})", bind_addr, sni);
+        tracing::debug!(target: "fairway", "sni {}: no route (sni={:?})", bind_addr, sni);
         return Ok(());
     };
     drop(snapshot);
@@ -256,7 +256,7 @@ pub async fn run_udp(
         map: Mutex::new(HashMap::new()),
         idle_timeout: Duration::from_secs(idle_timeout_secs.max(5)),
     });
-    eprintln!("[hyo] udp relay listening on udp://{} -> {}", main_sock.local_addr().map(|a| a.to_string()).unwrap_or_default(), target_str);
+    eprintln!("[fairway] udp relay listening on udp://{} -> {}", main_sock.local_addr().map(|a| a.to_string()).unwrap_or_default(), target_str);
 
     // Downstream direction: one task per session socket.
     {
@@ -282,13 +282,13 @@ pub async fn run_udp(
         let sess = match table.get_or_create(peer, target, &mut spawn_reader) {
             Ok(s) => s,
             Err(e) => {
-                tracing::debug!(target: "hyo", "udp session create failed: {e}");
+                tracing::debug!(target: "fairway", "udp session create failed: {e}");
                 continue;
             }
         };
         table.touch(&peer);
         if let Err(e) = sess.send(&buf[..len]).await {
-            tracing::debug!(target: "hyo", "udp send failed: {e}");
+            tracing::debug!(target: "fairway", "udp send failed: {e}");
         }
         // Downstream reader per new session.
         if spawn_reader {

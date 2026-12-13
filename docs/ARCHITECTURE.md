@@ -1,17 +1,43 @@
 # Architecture
 
-hyo is a **thread-per-core** edge proxy. Each worker thread owns a slice of
+Zhensegg Fairway is a **thread-per-core** edge proxy. Each worker thread owns a slice of
 everything: its own accept loop, its own upstream connection pools, its own
 load-balancer state and its own statistics shard. Cross-thread sharing is
 reduced to rare, read-mostly atomics (host health), so there is no cache-line
 ping-pong on the hot path.
 
+## Release boundary
+
+Fairway runs on the VPS with a local TOML file. The default Tokio/Hyper
+engine is the first release target. The optional io_uring engine shares
+configuration and routing, and needs separate transport tests.
+
+```text
+operator / future Cloud agent -> local file -> Config -> validated snapshot
+                                                           |
+visitor -> listener -> HTTP worker -> router -> upstream   |
+                           ^-------------------------------+
+```
+
+* **One configuration contract.** Keep static validation in `config` and
+  runtime preparation in `core`. Startup and reload must agree on valid
+  input. Keep sockets, DNS and ACME out of static checks. A successful
+  check cannot prove the public site works.
+* **One request path per engine.** Keep routing decisions in the shared
+  router. Worker threads never call Cloud. This lets a VPS continue serving
+  its last accepted routes during a control plane outage.
+* **Separate management.** A future agent should stage changes locally,
+  verify the new route, then persist the confirmed revision for recovery.
+  This adds a local process but keeps credentials and Cloud outages out of
+  request handling. Today reload protects only the in-memory snapshot.
+  Recovery after restart still requires a valid file on disk.
+
 ## Two engines
 
 | engine | runtime | role |
 |---|---|---|
-| `hyo` | tokio + hyper 1.x | full-featured default: HTTP/1.1, h2, H3 frontend, TLS, tunnels |
-| `hyo-uring` | monoio + io_uring | maximum-throughput HTTP/1.1 with a hand-written codec |
+| `fairway` | tokio + hyper 1.x | full-featured default: HTTP/1.1, h2, H3 frontend, TLS, tunnels |
+| `fairway-uring` | monoio + io_uring | maximum-throughput HTTP/1.1 with a hand-written codec |
 
 Both share the same configuration, routing table, health checking and metrics.
 
@@ -47,16 +73,17 @@ histograms per shard, merged into p50/p90/p99 and Prometheus buckets.
 
 Config → new immutable `Snapshot { core, registry }` swapped through
 `arc_swap::ArcSwap`. Workers load the snapshot once per request; listeners,
-threads and pools are untouched. SIGHUP or `POST /admin/reload`.
+threads and pools are untouched. SIGHUP or `POST /reload` on the admin listener.
 
 ## Hot upgrade
 
-The running instance exposes `/tmp/hyo-takeover-<port>`. A freshly started
-binary with `HYO_TAKEOVER_SOCK=<path>` receives every listening fd over
-`SCM_RIGHTS`, acks, and the old process drains and exits. Active QUIC
-connections are the only casualty (the endpoint is re-created).
+The optional Unix `takeover` feature passes listening descriptors over
+`/tmp/fairway-takeover-<port>` to a process started with
+`FAIRWAY_TAKEOVER_SOCK=<path>`. This is experimental. The parent signals
+handoff before confirming child readiness. In-flight connections and QUIC
+sessions are not guaranteed to survive.
 
-## io_uring engine (`hyo-uring`)
+## io_uring engine (`fairway-uring`)
 
 Same sharding model, but the data path is a hand-written HTTP/1.1 codec
 (httparse) over [monoio]. Connection buffers are reused `Vec`s driven by

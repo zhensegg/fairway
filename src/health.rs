@@ -61,7 +61,7 @@ async fn probe_all(
             };
             host.set_healthy(ok);
             if !ok {
-                tracing::warn!(target: "hyo", "health check FAILED for {}", host.addr);
+                tracing::warn!(target: "fairway", "health check FAILED for {}", host.addr);
             }
         }));
     }

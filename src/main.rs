@@ -5,10 +5,10 @@ use arc_swap::ArcSwap;
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex as AsyncMutex};
 
-use hyo::admin::AdminCtx;
-use hyo::core;
-use hyo::lb::LbLocal;
-use hyo::worker::WorkerCtx;
+use fairway::admin::AdminCtx;
+use fairway::core;
+use fairway::lb::LbLocal;
+use fairway::worker::WorkerCtx;
 
 #[cfg(all(unix, feature = "takeover"))]
 use std::os::unix::io::RawFd;
@@ -19,7 +19,7 @@ type RawFd = i32;
 fn tcp_from_fd(fd: RawFd) -> Result<std::net::TcpListener, String> {
     #[cfg(all(unix, feature = "takeover"))]
     {
-        return hyo::takeover::tcp_from_fd(fd).map_err(|e| e.to_string());
+        return fairway::takeover::tcp_from_fd(fd).map_err(|e| e.to_string());
     }
     #[cfg(not(all(unix, feature = "takeover")))]
     {
@@ -31,7 +31,7 @@ fn tcp_from_fd(fd: RawFd) -> Result<std::net::TcpListener, String> {
 fn udp_from_fd(fd: RawFd) -> Result<std::net::UdpSocket, String> {
     #[cfg(all(unix, feature = "takeover"))]
     {
-        return hyo::takeover::udp_from_fd(fd).map_err(|e| e.to_string());
+        return fairway::takeover::udp_from_fd(fd).map_err(|e| e.to_string());
     }
     #[cfg(not(all(unix, feature = "takeover")))]
     {
@@ -54,7 +54,7 @@ fn pin_worker(i: usize) {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config_path = std::env::args().nth(1).unwrap_or_else(|| "config.toml".to_string());
-    let cfg = hyo::config::Config::load(&config_path)?;
+    let cfg = fairway::config::Config::load(&config_path)?;
     cfg.validate()?;
 
     let workers = if cfg.global.workers > 0 {
@@ -91,7 +91,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Canonical FD order for hot upgrade:
     //   [http x workers][admin][sni x M][udp x K]
     #[cfg(all(unix, feature = "takeover"))]
-    let takeover_path_env = std::env::var("HYO_TAKEOVER_SOCK").ok();
+    let takeover_path_env = std::env::var("FAIRWAY_TAKEOVER_SOCK")
+        .or_else(|_| std::env::var("HYO_TAKEOVER_SOCK"))
+        .ok();
     #[cfg(not(all(unix, feature = "takeover")))]
     let takeover_path_env: Option<String> = None;
 
@@ -106,8 +108,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(all(unix, feature = "takeover"))]
         {
             takeover_fds =
-                Some(hyo::takeover::recv_listener_fds(path, total_fds).map_err(|e| e.to_string())?);
-            eprintln!("[hyo] hot upgrade: took over {total_fds} listener fds");
+                Some(fairway::takeover::recv_listener_fds(path, total_fds).map_err(|e| e.to_string())?);
+            eprintln!("[fairway] hot upgrade: took over {total_fds} listener fds");
         }
     }
 
@@ -167,8 +169,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // TLS frontend: ACME-managed (dynamic resolver) or static PEM files.
     let tls_front = match &cfg.acme {
         Some(ac) => {
-            let f = hyo::tlsfront::dynamic_frontend()?;
-            handles.push(hyo::acme::spawn_manager(
+            let f = fairway::tlsfront::dynamic_frontend()?;
+            handles.push(fairway::acme::spawn_manager(
                 ac.clone(),
                 f.resolver.clone(),
                 shutdown_rx.clone(),
@@ -181,7 +183,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let snap_shared: core::SharedSnap = Arc::new(ArcSwap::from_pointee(snapshot));
 
     eprintln!(
-        "[hyo] config: {} upstream(s), {} route(s), {} worker thread(s), tls={} acme={} takeover={}",
+        "[fairway] config: {} upstream(s), {} route(s), {} worker thread(s), tls={} acme={} takeover={}",
         cfg.upstreams.len(),
         cfg.routes.len(),
         workers,
@@ -201,7 +203,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .enable_all()
                 .build()
                 .expect("health runtime");
-            rt.block_on(async move { hyo::health::run(snap, shutdown).await });
+            rt.block_on(async move { fairway::health::run(snap, shutdown).await });
         });
     }
 
@@ -222,9 +224,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .build()
                 .expect("admin runtime");
             if let Err(e) =
-                rt.block_on(async move { hyo::admin::run_admin(admin_ctx, l, shutdown).await })
+                rt.block_on(async move { fairway::admin::run_admin(admin_ctx, l, shutdown).await })
             {
-                eprintln!("[hyo] admin error: {e}");
+                eprintln!("[fairway] admin error: {e}");
             }
         });
     }
@@ -252,7 +254,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
                 while sig.recv().await.is_some() {
                     if let Err(e) = admin_ctx.reload() {
-                        eprintln!("[hyo] SIGHUP reload failed: {e}");
+                        eprintln!("[fairway] SIGHUP reload failed: {e}");
                     }
                 }
             });
@@ -265,7 +267,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             snap: snap_shared.clone(),
             shard_idx: i,
             lb: LbLocal::new(n_upstreams),
-            pool: AsyncMutex::new(hyo::pool::Pool::new(
+            pool: AsyncMutex::new(fairway::pool::Pool::new(
                 cfg.global.pool_max_idle,
                 Duration::from_secs(cfg.global.pool_idle_timeout_secs),
             )),
@@ -280,10 +282,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .expect("worker runtime");
             let res = rt.block_on(async move {
                 let listener = TcpListener::from_std(l)?;
-                hyo::worker::run_worker(listener, ctx, shutdown).await
+                fairway::worker::run_worker(listener, ctx, shutdown).await
             });
             if let Err(e) = res {
-                eprintln!("[hyo] worker {i} error: {e}");
+                eprintln!("[fairway] worker {i} error: {e}");
             }
         }));
     }
@@ -304,15 +306,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 snap,
                 shard_idx: workers,
                 lb: LbLocal::new(n_upstreams),
-                pool: AsyncMutex::new(hyo::pool::Pool::new(
+                pool: AsyncMutex::new(fairway::pool::Pool::new(
                     cfg.global.pool_max_idle,
                     Duration::from_secs(cfg.global.pool_idle_timeout_secs),
                 )),
             });
             if let Err(e) =
-                rt.block_on(async move { hyo::http3::run(addr, ctx.snap.clone(), ctx, shutdown).await })
+                rt.block_on(async move { fairway::http3::run(addr, ctx.snap.clone(), ctx, shutdown).await })
             {
-                eprintln!("[hyo] http3 error: {e}");
+                eprintln!("[fairway] http3 error: {e}");
             }
         }));
     }
@@ -330,9 +332,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .expect("sni runtime");
             if let Err(e) = rt.block_on(async move {
                 let listener = TcpListener::from_std(l)?;
-                hyo::l4::run_sni(listener, addr, snap, shutdown).await
+                fairway::l4::run_sni(listener, addr, snap, shutdown).await
             }) {
-                eprintln!("[hyo] sni error: {e}");
+                eprintln!("[fairway] sni error: {e}");
             }
         }));
     }
@@ -349,9 +351,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .build()
                 .expect("udp runtime");
             if let Err(e) =
-                rt.block_on(async move { hyo::l4::run_udp(s, target, timeout, shutdown).await })
+                rt.block_on(async move { fairway::l4::run_udp(s, target, timeout, shutdown).await })
             {
-                eprintln!("[hyo] udp error: {e}");
+                eprintln!("[fairway] udp error: {e}");
             }
         }));
     }
@@ -359,7 +361,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Parent only: serve hot-upgrade handoffs to a future instance.
     #[cfg(all(unix, feature = "takeover"))]
     if takeover_path_env.is_none() {
-        let path = hyo::takeover::sock_path(&cfg.listeners.http.addr);
+        let path = fairway::takeover::sock_path(&cfg.listeners.http.addr);
         let all_fds: Vec<RawFd> = takeover_send_fds.clone();
         let tx = shutdown_tx.clone();
         std::thread::spawn(move || {
@@ -368,9 +370,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .build()
                 .expect("takeover runtime");
             if let Err(e) =
-                rt.block_on(async move { hyo::takeover::serve_takeover(path, Arc::new(all_fds), tx, shutdown_rx).await })
+                rt.block_on(async move { fairway::takeover::serve_takeover(path, Arc::new(all_fds), tx, shutdown_rx).await })
             {
-                eprintln!("[hyo] takeover error: {e}");
+                eprintln!("[fairway] takeover error: {e}");
             }
         });
     }
@@ -379,7 +381,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
     rt.block_on(async {
         let _ = tokio::signal::ctrl_c().await;
-        eprintln!("[hyo] shutting down");
+        eprintln!("[fairway] shutting down");
         let _ = shutdown_tx.send(true);
         tokio::time::sleep(Duration::from_secs(10)).await; // drain grace
     });
@@ -414,7 +416,7 @@ fn make_listeners(addr: &str, n: usize) -> Result<Vec<std::net::TcpListener>, Bo
                 }
                 return Ok(v);
             }
-            Err(e) => eprintln!("[hyo] reuseport bind failed ({e}), falling back to shared socket"),
+            Err(e) => eprintln!("[fairway] reuseport bind failed ({e}), falling back to shared socket"),
         }
     }
     let first = std::net::TcpListener::bind(addr)?;

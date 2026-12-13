@@ -103,7 +103,7 @@ pub fn load_certified_key(cert_path: &str, key_path: &str) -> Result<CertifiedKe
 
 /// Self-signed stand-in until ACME completes (handshakes fail cleanly meanwhile).
 pub fn placeholder_cert() -> CertifiedKey {
-    challenge_like_cert("hyo.placeholder", None)
+    challenge_like_cert("fairway.placeholder", None)
 }
 
 /// RFC 8737 TLS-ALPN-01 challenge certificate.

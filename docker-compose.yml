@@ -1,18 +1,18 @@
-name: hyo
+name: fairway
 services:
   upstream1:
     build: .
-    entrypoint: ["hyo-upstream", "0.0.0.0:9001", "up1"]
+    entrypoint: ["fairway-upstream", "0.0.0.0:9001", "up1"]
 
   upstream2:
     build: .
-    entrypoint: ["hyo-upstream", "0.0.0.0:9002", "up2"]
+    entrypoint: ["fairway-upstream", "0.0.0.0:9002", "up2"]
 
-  hyo:
+  fairway:
     build: .
     ports:
       - "8080:8080"
-      - "9999:9999"
+      - "127.0.0.1:9999:9999"
     depends_on:
       - upstream1
       - upstream2

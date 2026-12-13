@@ -65,11 +65,11 @@ email       = "you@example.com"
 domains     = ["edge.example.com"]
 staging     = false                 # true -> LE staging endpoint
 storage_dir = "data/acme"
-directory_url = ""                  # optional: private CA / pebble
+# directory_url = ""                  # optional: private CA / pebble
 ```
 
-Certificates renew at day 60 and hot-swap into both the TCP-TLS and HTTP/3
-frontends without a restart.
+ACME is experimental. Issuance and renewal still require fixes and
+end-to-end testing. Use static certificates for now.
 
 ## tunnel
 
@@ -81,7 +81,7 @@ enabled = true
 token   = "long-random-string"
 ```
 
-Clients: `curl -x http://hyo:8080 --proxy-header "Proxy-Authorization: Bearer <token>" https://target/`
+Clients: `curl -x http://fairway:8080 --proxy-header "Proxy-Authorization: Bearer <token>" https://target/`
 
 ## upstreams & routes
 
@@ -92,7 +92,7 @@ hosts        = ["127.0.0.1:3000"]  # ip:port or hostname:port (DNS at start)
 strategy     = "least_conn"        # or "round_robin"
 protocol     = "http1"             # or "h2"
 tls          = false               # TLS to upstream (system roots)
-ca_cert      = ""                  # optional custom CA pem
+# ca_cert    = ""                  # optional custom CA pem
 retries      = 1                   # idempotent bodyless requests only
 breaker_5xx  = 5                   # consecutive 5xx -> eject to cooldown
 health_check = { path = "/healthz", interval_secs = 5, timeout_ms = 2000 }
@@ -102,10 +102,9 @@ path     = "/api"     # longest prefix wins
 upstream = "app"
 ```
 
-## reload & upgrade
+## Reload and upgrade
 
-* `kill -HUP <pid>` or `curl -X POST /admin/reload` — routes, upstreams,
-  limits and TLS certs apply live.
-* Binary upgrade: start the new version with the same config; it takes over
-  all listening sockets automatically and the old process drains.
-
+Send SIGHUP or `POST /reload` to the admin listener to refresh routes
+and upstreams. Restart for listener or ACME changes. Keep a working copy
+of the previous file for recovery after a failed reload.
+See [architecture](ARCHITECTURE.md#hot-upgrade) for experimental binary handoff.

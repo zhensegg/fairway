@@ -1,4 +1,4 @@
-//! Minimal upstream echo server for testing hyo.
+//! Minimal upstream echo server for testing fairway.
 //!
 //! Usage: cargo run --example upstream -- [--h2] 127.0.0.1:9001 up1
 

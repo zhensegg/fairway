@@ -1,4 +1,4 @@
-//! Minimal wrk-style load generator for benchmarking hyo.
+//! Minimal wrk-style load generator for benchmarking fairway.
 //!
 //! Usage: bench.exe <host:port> <path> <connections> <seconds> <threads> [--h2]
 

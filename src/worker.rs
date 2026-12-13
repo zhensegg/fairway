@@ -133,7 +133,7 @@ pub async fn run_worker(
         let snap = ctx.snap.load();
         let core = &snap.core;
         if ConnGuard::acquire(core.max_conns).is_none() {
-            tracing::warn!(target: "hyo", "connection limit {} reached, dropping", core.max_conns);
+            tracing::warn!(target: "fairway", "connection limit {} reached, dropping", core.max_conns);
             drop(stream);
             continue;
         }
@@ -150,7 +150,7 @@ pub async fn run_worker(
                     serve_conn(ServerIo::Tls(s), ctx.clone(), alpn.as_deref() == Some(b"h2")).await;
                 }
                 Err(e) => {
-                    tracing::debug!(target: "hyo", "tls handshake failed: {e}");
+                    tracing::debug!(target: "fairway", "tls handshake failed: {e}");
                 }
             }
         } else {
@@ -184,7 +184,7 @@ async fn serve_conn(io: ServerIo, ctx: Arc<WorkerCtx>, alpn_h2: bool) {
             .await
     };
     if let Err(e) = res {
-        tracing::debug!(target: "hyo", "conn error: {e}");
+        tracing::debug!(target: "fairway", "conn error: {e}");
     }
 }
 
@@ -376,7 +376,7 @@ where
         let upgraded = match hyper::upgrade::on(&mut req).await {
             Ok(u) => u,
             Err(e) => {
-                tracing::debug!(target: "hyo", "connect upgrade failed: {e}");
+                tracing::debug!(target: "fairway", "connect upgrade failed: {e}");
                 return;
             }
         };
@@ -386,7 +386,7 @@ where
                 t
             }
             Err(e) => {
-                tracing::debug!(target: "hyo", "connect target {authority}: {e}");
+                tracing::debug!(target: "fairway", "connect target {authority}: {e}");
                 return;
             }
         };
@@ -394,7 +394,7 @@ where
         let mut target = target;
         let copied = tokio::io::copy_bidirectional(&mut io, &mut target).await;
         if copied.is_err() {
-            tracing::debug!(target: "hyo", "connect tunnel closed with error");
+            tracing::debug!(target: "fairway", "connect tunnel closed with error");
         }
     });
 
@@ -563,7 +563,7 @@ where
                 if attempt >= attempts {
                     break Err(FwdError::Backend);
                 }
-                tracing::warn!(target: "hyo", "upstream {} failed ({e}), retry {attempt}/{}", host.addr, attempts - 1);
+                tracing::warn!(target: "fairway", "upstream {} failed ({e}), retry {attempt}/{}", host.addr, attempts - 1);
             }
         }
     };

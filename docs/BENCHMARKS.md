@@ -3,7 +3,7 @@
 ## Setup
 
 * WSL2 VM, 28 logical cores (laptop class) — **everything on one box**:
-  wrk, hyo and the upstreams all fight for the same CPU. This is the worst
+  wrk, fairway and the upstreams all fight for the same CPU. This is the worst
   case for a proxy; treat the numbers as a floor, not a ceiling.
 * Backend: raw-socket HTTP server, canned minimal response (~40 bytes).
 * Client: `wrk` inside the same Docker network (`--network host`).
@@ -11,13 +11,12 @@
 Reproduce:
 
 ```bash
-docker build -t hyo .
+docker build -t fairway .
 # two minimal backends
-docker run -d --name b1 --network host -e ROLE=backend -e BACKEND_PORT=9003 -e TINY=1 hyo
-docker run -d --name b2 --network host -e ROLE=backend -e BACKEND_PORT=9004 -e TINY=1 hyo
-# proxy (io_uring engine): add --security-opt seccomp=unconfined and
-# entrypoint hyo-uring for the uring build
-docker run -d --name p --network host -e CONFIG=/etc/hyo/bench.toml hyo
+docker run -d --name b1 --network host -e ROLE=backend -e BACKEND_PORT=9003 -e TINY=1 fairway
+docker run -d --name b2 --network host -e ROLE=backend -e BACKEND_PORT=9004 -e TINY=1 fairway
+# proxy (the bundled image runs the default engine)
+docker run -d --name p --network host -e CONFIG=/etc/fairway/bench.toml fairway
 wrk -t12 -c1024 -d15s http://127.0.0.1:8080/bench/static
 ```
 
@@ -27,8 +26,8 @@ Multiple 15 s runs, best of 3, wrk 12 threads / 1024 connections:
 
 | engine | req/s | notes |
 |---|---|---|
-| `hyo-uring` | **778 k** | custom h1 codec over io_uring |
-| `hyo` (tokio/hyper) | 752 k | HTTP/1.1 keep-alive pool |
+| `fairway-uring` | **778 k** | custom h1 codec over io_uring |
+| `fairway` (tokio/hyper) | 752 k | HTTP/1.1 keep-alive pool |
 
 Latency p99 stays under ~2 ms while the box is saturated by the load generator
 and backends themselves.
