@@ -78,6 +78,24 @@ hosts = ["127.0.0.1:{self.b.server_port}"]
 """
         self.first = self.base + '[[routes]]\npath="/"\nupstream="a"\n'
         self.next = self.base + self.second + '[[routes]]\npath="/"\nupstream="b"\n'
+        self.sites = self.base + self.second + """
+[[routes]]
+host="A.Test."
+path="/"
+upstream="a"
+[[routes]]
+host="a.test"
+path="/api"
+upstream="b"
+[[routes]]
+host="a.test"
+path="/api/v2"
+upstream="a"
+[[routes]]
+host="b.test"
+path="/"
+upstream="b"
+"""
         self.conf.write_text(self.first)
         self.proc = None
         self.addCleanup(self.stop)
@@ -118,6 +136,57 @@ hosts = ["127.0.0.1:{self.b.server_port}"]
 
     def reload(self):
         return request(self.admin, "/reload", method="POST")[0]
+
+    def test_sites_and_prefixes(self):
+        self.conf.write_text(self.sites)
+        self.start()
+        for host, path, body in [
+            ("a.test", "/", "A/"),
+            ("B.TEST.:443", "/", "B/"),
+            ("a.test:80", "/api?foo=1", "B/api?foo=1"),
+            ("a.test", "/api/v2/test", "A/api/v2/test"),
+            ("a.test", "/apix", "A/apix"),
+            ("b.test", "/api/v2/test", "B/api/v2/test"),
+        ]:
+            with self.subTest(host=host, path=path):
+                self.assertEqual(request(self.http, path, host), (200, body))
+        for host in ("unknown.test", "x.a.test", "a.test.example"):
+            self.assertEqual(request(self.http, "/", host)[0], 404)
+        self.assertEqual(request(self.http, "/", "a.test:bad")[0], 400)
+        self.assertEqual(request(self.http, "http://b.test/", "a.test")[0], 400)
+
+    def test_live_site_changes_survive_restart(self):
+        self.start()
+        self.conf.write_text(self.sites)
+        self.assertEqual(self.reload(), 200)
+        self.assertEqual(request(self.http, "/", "b.test"), (200, "B/"))
+        self.conf.write_text(self.sites.replace('host="b.test"', 'host="a.test"'))
+        self.assertEqual(self.reload(), 500)
+        self.assertEqual(self.backup.read_text(), self.sites)
+        self.stop()
+        self.start()
+        self.assertEqual(request(self.http, "/", "b.test"), (200, "B/"))
+        self.assertEqual(request(self.http, "/", "other.test")[0], 404)
+
+    def test_static_tls_virtual_hosts(self):
+        cert, key = self.root / "cert.pem", self.root / "key.pem"
+        subprocess.run(["openssl", "req", "-x509", "-nodes", "-newkey", "ec",
+                        "-pkeyopt", "ec_paramgen_curve:prime256v1", "-subj", "/CN=a.test",
+                        "-addext", "subjectAltName=DNS:a.test,DNS:b.test,DNS:unknown.test",
+                        "-keyout", key, "-out", cert, "-days", "1"], check=True, capture_output=True)
+        tls = f'tls = {{ cert = "{cert}", key = "{key}" }}\n'
+        self.conf.write_text(self.sites.replace("[admin]", tls + "[admin]"))
+        self.start()
+        versions = ["1.1"] if BIN.name.endswith("-uring") else ["1.1", "2"]
+        for version in versions:
+            for name, result in [("a.test", "A/|200"), ("b.test", "B/|200"), ("unknown.test", "no route|404")]:
+                with self.subTest(version=version, name=name):
+                    out = subprocess.check_output([
+                        "curl", "--silent", "--show-error", "--http" + version, "--max-time", "5",
+                        "--noproxy", "*", "--cacert", cert, "--resolve", f"{name}:{self.http}:127.0.0.1",
+                        "-w", "|%{http_code}|%{http_version}", f"https://{name}:{self.http}/"
+                    ], text=True)
+                    self.assertEqual(out.replace("\n", ""), result + "|" + version)
 
     def test_reload_crash_recover_repair(self):
         self.start()

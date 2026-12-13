@@ -9,6 +9,7 @@ pub mod http3;
 pub mod l4;
 pub mod lb;
 pub mod pool;
+pub mod router;
 pub mod stats;
 pub mod tlsfront;
 

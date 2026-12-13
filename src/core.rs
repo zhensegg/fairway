@@ -10,45 +10,7 @@ use crate::lb::Upstream;
 use crate::stats::Registry;
 use crate::tlsfront::TlsFrontend;
 
-fn path_matches(path: &str, prefix: &str) -> bool {
-    if path == prefix {
-        return true;
-    }
-    if prefix.ends_with('/') {
-        return path.starts_with(prefix);
-    }
-    path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/')
-}
-
-pub struct Router {
-    routes: Vec<(String, Arc<Upstream>)>,
-}
-
-impl Router {
-    pub fn build(cfg: &Config, upstreams: &[Arc<Upstream>]) -> Self {
-        let mut routes: Vec<(String, Arc<Upstream>)> = cfg
-            .routes
-            .iter()
-            .map(|r| {
-                let u = upstreams
-                    .iter()
-                    .find(|u| u.name == r.upstream)
-                    .expect("validated route upstream");
-                (r.path.clone(), u.clone())
-            })
-            .collect();
-        routes.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-        Self { routes }
-    }
-
-    /// Longest-prefix match, returns shared upstream without allocations.
-    pub fn match_path<'a>(&'a self, path: &str) -> Option<&'a Arc<Upstream>> {
-        self.routes
-            .iter()
-            .find(|(p, _)| path_matches(path, p))
-            .map(|(_, u)| u)
-    }
-}
+pub use crate::router::Router;
 
 /// IPv4 CIDR allow-list for trusted proxies ("10.0.0.0/8", "172.17.0.5").
 #[derive(Clone)]

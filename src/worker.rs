@@ -206,6 +206,7 @@ fn gen_request_id() -> String {
 
 #[derive(Debug)]
 enum FwdError {
+    InvalidHost,
     NoRoute,
     NoHealthyHost,
     Timeout,
@@ -216,6 +217,7 @@ enum FwdError {
 impl FwdError {
     fn status_code(&self) -> StatusCode {
         match self {
+            FwdError::InvalidHost => StatusCode::BAD_REQUEST,
             FwdError::NoRoute => StatusCode::NOT_FOUND,
             FwdError::NoHealthyHost => StatusCode::SERVICE_UNAVAILABLE,
             FwdError::Timeout => StatusCode::GATEWAY_TIMEOUT,
@@ -226,6 +228,7 @@ impl FwdError {
 
     fn label(&self) -> &'static str {
         match self {
+            FwdError::InvalidHost => "invalid_host",
             FwdError::NoRoute => "no_route",
             FwdError::NoHealthyHost => "no_healthy",
             FwdError::Timeout => "timeout",
@@ -238,6 +241,7 @@ impl FwdError {
 fn error_response(err: &FwdError, req_id: Option<&str>) -> Response<DynBody> {
     let code = err.status_code();
     let msg = match err {
+        FwdError::InvalidHost => "invalid host\n",
         FwdError::NoRoute => "no route\n",
         FwdError::NoHealthyHost => "no healthy upstream host\n",
         FwdError::Timeout => "upstream timeout\n",
@@ -425,11 +429,12 @@ where
     let shard = &snap.registry.shards[ctx.shard_idx];
 
     let (mut parts, body) = req.into_parts();
+    let downstream_version = parts.version;
 
-    let upstream = match core.router.match_path(parts.uri.path()) {
-        Some(u) => u.clone(),
-        None => return Err(FwdError::NoRoute),
-    };
+    let hosts = parts.headers.get_all(hyper::header::HOST).iter().map(HeaderValue::as_bytes);
+    let upstream = core.router.select(&parts.uri, hosts)
+        .map_err(|_| FwdError::InvalidHost)?
+        .ok_or(FwdError::NoRoute)?;
 
     // body size limit on content-length fast path
     let clen = parts
@@ -463,13 +468,11 @@ where
     }
 
     let actives = &shard.host_active[upstream.idx];
-    let host_idx = match shard.lb.pick(&upstream, actives) {
+    let host_idx = match shard.lb.pick(upstream, actives) {
         Some(i) => i,
         None => return Err(FwdError::NoHealthyHost),
     };
     let host = upstream.hosts[host_idx].clone();
-    actives[host_idx].fetch_add(1, Relaxed);
-    shard.host_requests[upstream.idx][host_idx].fetch_add(1, Relaxed);
 
     let pq = parts.uri.path_and_query().cloned()
         .unwrap_or_else(|| hyper::http::uri::PathAndQuery::from_static("/"));
@@ -505,6 +508,8 @@ where
     let mut attempt = 0usize;
     let attempts = 1usize + retry_head.as_ref().map(|_| upstream.retries as usize).unwrap_or(0);
 
+    actives[host_idx].fetch_add(1, Relaxed);
+    shard.host_requests[upstream.idx][host_idx].fetch_add(1, Relaxed);
     let mut base_req = Some(Request::from_parts(parts, body.boxed_unsync()));
     let result = loop {
         attempt += 1;
@@ -533,7 +538,7 @@ where
         let sent = match core.request_timeout {
             Some(d) => match tokio::time::timeout(d, fut).await {
                 Ok(inner) => inner,
-                Err(_elapsed) => return Err(FwdError::Timeout),
+                Err(_elapsed) => break Err(FwdError::Timeout),
             },
             None => fut.await,
         };
@@ -560,6 +565,7 @@ where
     match result {
         Ok(resp) => {
             let (mut rparts, rbody) = resp.into_parts();
+            rparts.version = downstream_version;
             strip_hop_by_hop(&mut rparts.headers);
             Ok(ForwardResult {
                 resp: Response::from_parts(rparts, rbody.boxed_unsync()),

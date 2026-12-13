@@ -464,7 +464,7 @@ fn build_upstream_head(req: &ReqHead, host_authority: &str, xff: &str) -> Vec<u8
 async fn write_error<I: AsyncWriteRent>(down: &mut Conn<I>, code: u16, msg: &'static str) -> std::io::Result<()> {
     let body = format!("{msg}\n");
     let head = format!(
-        "HTTP/1.1 {code} proxy-error\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\nconnection: keep-alive\r\n\r\n{body}",
+        "HTTP/1.1 {code} proxy-error\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     )
     .into_bytes();
@@ -591,16 +591,26 @@ async fn forward_inner(
     remote_ip: &str,
     down: &mut Conn<SrvIo>,
 ) -> std::io::Result<bool> {
-    let path = std::str::from_utf8(&req.path).unwrap_or("/");
-    let Some(up) = snap.core.router.match_path(path) else {
-        write_error(down, 404, "no route").await?;
-        return Ok(true);
+    let hosts = req.hdrs.iter().filter(|(k, _)| k == b"host").map(|(_, v)| v.as_slice());
+    let route = hyper::Uri::try_from(req.path.as_slice())
+        .map_err(|_| fairway::router::InvalidHost)
+        .and_then(|uri| snap.core.router.select(&uri, hosts));
+    let up = match route {
+        Ok(Some(up)) => up,
+        Ok(None) => {
+            write_error(down, 404, "no route").await?;
+            return Ok(false);
+        }
+        Err(_) => {
+            write_error(down, 400, "invalid request host or URI").await?;
+            return Ok(false);
+        }
     };
     let shard = &snap.registry.shards[sh.shard_idx];
     let actives = &shard.host_active[up.idx];
     let Some(host_idx) = shard.lb.pick(up, actives) else {
         write_error(down, 503, "no healthy upstream host").await?;
-        return Ok(true);
+        return Ok(false);
     };
     let host = up.hosts[host_idx].clone();
     actives[host_idx].fetch_add(1, Relaxed);

@@ -245,7 +245,10 @@ fn hc_default_timeout_ms() -> u64 {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RouteConfig {
+    /// Omit on all routes for the original path-only mode.
+    pub host: Option<String>,
     /// Prefix path, longest match wins ("/" matches everything).
     pub path: String,
     pub upstream: String,
@@ -310,6 +313,7 @@ impl Config {
                 return Err(format!("sni listener {} has no routes and no default", s.addr).into());
             }
         }
+        crate::router::validate(&self.routes)?;
         for r in &self.routes {
             if r.path.is_empty() || !r.path.starts_with('/') {
                 return Err(format!("route path {:?} must start with '/'", r.path).into());

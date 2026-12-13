@@ -116,6 +116,38 @@ path     = "/api"     # longest prefix wins
 upstream = "app"
 ```
 
+## Multiple domains on one HTTP listener
+
+```toml
+[[upstreams]]
+name = "web"
+hosts = ["127.0.0.1:3000"]
+[[upstreams]]
+name = "api"
+hosts = ["127.0.0.1:4000"]
+
+[[routes]]
+host = "a.test"
+path = "/"
+upstream = "web"
+[[routes]]
+host = "b.test"
+path = "/"
+upstream = "api"
+```
+
+Set `host` on every route to restrict routing to exact domain names.
+Use ASCII or Punycode without ports or wildcards. Case, a final dot and
+the request port do not affect matching. The longest path prefix wins
+within that domain. Unknown sites or unmatched paths return 404.
+Missing, invalid or conflicting HTTP host values return 400.
+Duplicate routes and mixed scoped/unscoped rules are rejected.
+Omit `host` everywhere for the original path-only mode.
+
+Fairway routes by HTTP Host or :authority after TLS negotiation.
+For HTTPS use one static certificate covering all configured names.
+L4 SNI passthrough is separate. This does not provision certificates.
+
 ## Reload and upgrade
 
 Send SIGHUP or `POST /reload` to refresh routes and upstreams. Both use a

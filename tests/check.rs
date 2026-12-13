@@ -82,6 +82,18 @@ fn rejects_dangling_route_and_duplicate_upstream() {
 }
 
 #[test]
+fn rejects_ambiguous_routes_and_invalid_hosts() {
+    for bad in ["", "*.test", "a.test:443", "-invalid.test", "a..test", "a.test..", "a/b"] {
+        rejects(&format!("{CONFIG}\nhost='{bad}'"), "exact ASCII domain");
+    }
+    let site = format!("{CONFIG}\nhost='A.Test.'");
+    let mixed = format!("{site}\n[[routes]]\npath='/'\nupstream='app'");
+    rejects(&mixed, "every route");
+    rejects(&format!("{mixed}\nhost='a.test'"), "duplicate route");
+    rejects(&format!("{CONFIG}\nhosts=['a.test']"), "invalid TOML");
+}
+
+#[test]
 fn rejects_malformed_addresses() {
     rejects(
         &CONFIG.replace("127.0.0.1:8080", "bad"),
