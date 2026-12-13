@@ -11,6 +11,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
+use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -23,6 +24,7 @@ use crate::worker::{BoxError, DynBody, ACTIVE_CONNS};
 /// Reloadable runtime shared between admin endpoint and SIGHUP handler.
 #[derive(Clone)]
 pub struct AdminCtx {
+    control: Option<Arc<crate::management::Control>>,
     pub snap: SharedSnap,
     store: Arc<Store>,
     initial: Arc<Config>,
@@ -30,8 +32,14 @@ pub struct AdminCtx {
 }
 
 impl AdminCtx {
-    pub fn new(snap: SharedSnap, store: Store, initial: &Config) -> Self {
+    pub fn new(
+        snap: SharedSnap,
+        store: Store,
+        initial: &Config,
+        control: Option<crate::management::Control>,
+    ) -> Self {
         Self {
+            control: control.map(Arc::new),
             snap,
             store: Arc::new(store),
             initial: Arc::new(initial.clone()),
@@ -47,10 +55,17 @@ impl AdminCtx {
     }
 
     fn apply(&self) -> Result<(), String> {
+        if self.control.is_some() {
+            return Err(
+                "managed node: submit a versioned change or restart for local policy changes"
+                    .into(),
+            );
+        }
         let _guard = self.lock.lock().map_err(|_| "reload lock poisoned")?;
         let (cfg, bytes) = Store::read(&self.store.primary)?;
         let old = &self.initial;
-        if cfg.listeners != old.listeners
+        if cfg.management.is_some()
+            || cfg.listeners != old.listeners
             || cfg.admin.addr != old.admin.addr
             || match (&cfg.acme, &old.acme) {
                 (Some(new), Some(old)) => !new.same_settings(old),
@@ -87,6 +102,7 @@ pub async fn run_admin(
 ) -> Result<(), BoxError> {
     let addr = ctx.snap.load().core.admin_addr.clone();
     let tcp = TcpListener::from_std(std_listener)?;
+    let slots = Arc::new(tokio::sync::Semaphore::new(64));
     eprintln!("[fairway] admin listening on http://{addr} (GET /stats /healthz /upstreams /metrics, POST /reload)");
     loop {
         let stream = tokio::select! {
@@ -97,15 +113,21 @@ pub async fn run_admin(
             },
         };
         let _ = stream.set_nodelay(true);
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
         let c = ctx.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let service = service_fn(move |req: Request<Incoming>| {
                 let c = c.clone();
                 async move { Ok::<_, Infallible>(admin_handle(c, req).await) }
             });
-            let _ = http1::Builder::new()
-                .serve_connection(TokioIo::new(stream), service)
-                .await;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                http1::Builder::new().serve_connection(TokioIo::new(stream), service),
+            )
+            .await;
         });
     }
     Ok(())
@@ -115,11 +137,16 @@ fn authorized(core: &Core, req: &Request<Incoming>) -> bool {
     if core.admin_token.is_empty() {
         return true; // dev mode
     }
-    req.headers()
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v == format!("Bearer {}", core.admin_token))
-        .unwrap_or(false)
+    let mut values = req.headers().get_all(AUTHORIZATION).iter();
+    let Some(value) = values.next() else {
+        return false;
+    };
+    values.next().is_none()
+        && bool::from(
+            value
+                .as_bytes()
+                .ct_eq(format!("Bearer {}", core.admin_token).as_bytes()),
+        )
 }
 
 fn unauthorized() -> Response<DynBody> {
@@ -159,6 +186,9 @@ async fn admin_handle(ctx: AdminCtx, req: Request<Incoming>) -> Response<DynBody
     if !authorized(core, &req) {
         return unauthorized();
     }
+    if path.starts_with("/v1/") {
+        return crate::management::handle(ctx.control, ctx.snap, req).await;
+    }
 
     match (req.method(), path.as_str()) {
         (&Method::GET, "/stats") => {
@@ -190,7 +220,7 @@ async fn admin_handle(ctx: AdminCtx, req: Request<Incoming>) -> Response<DynBody
     }
 }
 
-fn stats_json(core: &Core, registry: &Registry) -> Value {
+pub(crate) fn stats_json(core: &Core, registry: &Registry) -> Value {
     let elapsed = core.started.elapsed().as_secs_f64();
     let total = registry.total_requests();
     let upstreams: Vec<Value> = core

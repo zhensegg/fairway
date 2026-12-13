@@ -8,3 +8,11 @@ __pycache__/
 smoke_*.txt
 *.last-good
 *.last-good.tmp.*
+*.last-good.managed.json*
+/dist/
+*.db
+*.db-*
+identity.json
+admin.token
+receipt.json
+*.key

@@ -7,7 +7,6 @@ use http_body_util::Full;
 use hyper::client::conn::http2;
 use hyper::{Method, Request};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
@@ -98,23 +97,26 @@ async fn h2_ok(addr: &std::net::SocketAddr, path: &str) -> bool {
     false
 }
 
-async fn tcp_ok(addr: &std::net::SocketAddr, path: &str) -> bool {
-    let mut s = match TcpStream::connect(addr).await {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-    if s.write_all(req.as_bytes()).await.is_err() {
+pub(crate) async fn tcp_ok(addr: &std::net::SocketAddr, path: &str) -> bool {
+    let Ok(stream) = TcpStream::connect(addr).await else {
         return false;
-    }
-    let mut buf = [0u8; 512];
-    let n = match s.read(&mut buf).await {
-        Ok(n) if n > 0 => n,
-        _ => return false,
     };
-    let head = String::from_utf8_lossy(&buf[..n]);
-    head.split_whitespace()
-        .nth(1)
-        .map(|code| code.starts_with('2'))
-        .unwrap_or(false)
+    let Ok((mut client, conn)) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
+    else {
+        return false;
+    };
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let Ok(req) = Request::get(path)
+        .header("host", addr.to_string())
+        .header("connection", "close")
+        .body(Full::new(Bytes::new()))
+    else {
+        return false;
+    };
+    client
+        .send_request(req)
+        .await
+        .is_ok_and(|resp| resp.status().is_success())
 }

@@ -33,6 +33,7 @@ fn run() -> Result<(), String> {
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|v| *v > 0);
     let Boot {
+        control,
         store,
         config: cfg,
         workers,
@@ -96,7 +97,7 @@ fn run() -> Result<(), String> {
         ));
     }
     let snap_shared = Arc::new(ArcSwap::from_pointee(snapshot));
-    let admin = AdminCtx::new(snap_shared.clone(), store, &cfg);
+    let admin = AdminCtx::new(snap_shared.clone(), store, &cfg, control);
 
     eprintln!(
         "[fairway-uring] config: {} upstream(s), {} route(s), {} worker thread(s) (monoio/io_uring)",

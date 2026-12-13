@@ -61,6 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("crypto provider: {e:?}"))?;
 
     let Boot {
+        control,
         store,
         config: cfg,
         workers,
@@ -172,7 +173,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
     let snap_shared = Arc::new(ArcSwap::from_pointee(snapshot));
-    let admin = AdminCtx::new(snap_shared.clone(), store, &cfg);
+    let admin = AdminCtx::new(snap_shared.clone(), store, &cfg, control);
 
     eprintln!(
         "[fairway] config: {} upstream(s), {} route(s), {} worker thread(s), tls={} acme={} takeover={}",

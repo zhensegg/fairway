@@ -4,6 +4,8 @@ use serde::Deserialize;
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct Config {
+    #[serde(default)]
+    pub management: Option<crate::management::Policy>,
     pub listeners: Listeners,
     pub admin: Admin,
     #[serde(default)]
@@ -63,7 +65,7 @@ impl AcmeConfig {
             && self.ca_root == other.ca_root
     }
 
-    fn names(&self, routes: &[RouteConfig]) -> Result<Vec<String>, String> {
+    pub(crate) fn names(&self, routes: &[RouteConfig]) -> Result<Vec<String>, String> {
         use std::collections::BTreeSet;
         let normalize = |name: &str| {
             let name =
@@ -89,7 +91,7 @@ impl AcmeConfig {
             }
             names.insert(name);
         }
-        if names.is_empty() {
+        if names.is_empty() && !routes.is_empty() {
             return Err("[acme]: specify domains or use routes with host".into());
         }
         Ok(names.into_iter().collect())
@@ -239,7 +241,7 @@ where
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Strategy {
     RoundRobin,
@@ -352,6 +354,9 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        if let Some(policy) = &self.management {
+            policy.validate(self)?;
+        }
         if self
             .listeners
             .http
@@ -371,6 +376,9 @@ impl Config {
             );
         }
         if let Some(acme) = &self.acme {
+            if self.management.is_none() && self.routes.is_empty() && acme.domains.is_empty() {
+                return Err("[acme]: specify domains or use routes with host".into());
+            }
             if self.listeners.http.tls.is_some() {
                 return Err("[acme] and listeners.http.tls are mutually exclusive".into());
             }

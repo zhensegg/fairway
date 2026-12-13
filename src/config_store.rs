@@ -14,6 +14,7 @@ pub struct Store {
 }
 
 pub struct Boot {
+    pub control: Option<crate::management::Control>,
     pub store: Store,
     pub config: Config,
     pub workers: usize,
@@ -47,7 +48,17 @@ impl Store {
     /// Port conflicts are operational errors, not a reason to switch addresses.
     pub fn boot(self, worker_override: Option<usize>, supports_h3: bool) -> Result<Boot, String> {
         let prepare = |path: &Path| {
-            let (cfg, bytes) = Self::read(path)?;
+            let (mut cfg, bytes) = Self::read(path)?;
+            let control = if cfg.management.is_some() {
+                let mut journal = self.backup.as_os_str().to_owned();
+                journal.push(".managed.json");
+                Some(crate::management::Control::open(
+                    &mut cfg,
+                    PathBuf::from(journal),
+                )?)
+            } else {
+                None
+            };
             let workers = worker_override.unwrap_or_else(|| {
                 if cfg.global.workers > 0 {
                     cfg.global.workers
@@ -58,23 +69,27 @@ impl Store {
             let tls = cfg.acme.as_ref().map(crate::acme::frontend).transpose()?;
             let extra = usize::from(supports_h3 && cfg.listeners.http.http3);
             let snapshot = build_snapshot(&cfg, workers, extra, tls)?;
-            Ok::<_, String>((cfg, bytes, workers, snapshot))
+            Ok::<_, String>((cfg, bytes, workers, snapshot, control))
         };
 
-        let (config, pending, workers, snapshot) = match prepare(&self.primary) {
-            Ok((cfg, bytes, workers, snapshot)) => (cfg, Some(bytes), workers, snapshot),
+        let (config, pending, workers, snapshot, control) = match prepare(&self.primary) {
+            Ok((cfg, bytes, workers, snapshot, control)) => {
+                (cfg, Some(bytes), workers, snapshot, control)
+            }
             Err(primary) => {
-                let (cfg, _, workers, snapshot) = prepare(&self.backup).map_err(|backup| {
-                    format!("startup failed: {primary}; recovery failed: {backup}")
-                })?;
+                let (cfg, _, workers, snapshot, control) =
+                    prepare(&self.backup).map_err(|backup| {
+                        format!("startup failed: {primary}; recovery failed: {backup}")
+                    })?;
                 eprintln!(
                     "[fairway] {primary}; using last-good configuration from {}",
                     self.backup.display()
                 );
-                (cfg, None, workers, snapshot)
+                (cfg, None, workers, snapshot, control)
             }
         };
         Ok(Boot {
+            control,
             store: self,
             config,
             workers,
