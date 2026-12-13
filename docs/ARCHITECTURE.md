@@ -29,8 +29,8 @@ visitor -> listener -> HTTP worker -> router -> upstream   |
 * **Separate management.** A future agent should stage changes locally,
   verify the new route, then persist the confirmed revision for recovery.
   This adds a local process but keeps credentials and Cloud outages out of
-  request handling. Today reload protects only the in-memory snapshot.
-  Recovery after restart still requires a valid file on disk.
+  request handling. Fairway saves the last loadable configuration locally.
+  An agent must still verify that the application actually responds.
 
 ## Two engines
 

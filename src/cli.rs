@@ -2,7 +2,7 @@
 
 use crate::config::Config;
 
-pub fn startup(binary: &str) -> Result<Option<(String, Config)>, String> {
+pub fn startup(binary: &str) -> Result<Option<String>, String> {
     let args = std::env::args_os()
         .skip(1)
         .map(|arg| arg.into_string().map_err(|_| "expected a UTF-8 argument"))
@@ -24,10 +24,10 @@ pub fn startup(binary: &str) -> Result<Option<(String, Config)>, String> {
         _ => return Err(usage),
     };
 
-    let config = Config::load(path).map_err(|e| format!("{path}: {e}"))?;
     if check {
+        Config::load(path).map_err(|e| format!("{path}: {e}"))?;
         println!("{binary}: {path}: configuration OK");
         return Ok(None);
     }
-    Ok(Some((path.to_owned(), config)))
+    Ok(Some(path.to_owned()))
 }

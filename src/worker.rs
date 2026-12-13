@@ -20,7 +20,7 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 
 use crate::core::{Core, Snapshot};
-use crate::lb::{Host, LbLocal};
+
 use crate::pool::{ConnError, Pool};
 
 pub type DynBody = http_body_util::combinators::UnsyncBoxBody<Bytes, hyper::Error>;
@@ -50,7 +50,6 @@ fn strip_hop_by_hop(hm: &mut HeaderMap) {
 pub struct WorkerCtx {
     pub snap: crate::core::SharedSnap,
     pub shard_idx: usize,
-    pub lb: LbLocal,
     pub pool: tokio::sync::Mutex<Pool>,
 }
 
@@ -413,18 +412,6 @@ fn plain_status(code: StatusCode, msg: &'static str) -> Response<DynBody> {
         .unwrap()
 }
 
-fn make_uri(authority: &hyper::http::uri::Authority, pq: Option<&hyper::http::uri::PathAndQuery>) -> Uri {
-    Uri::builder()
-        .scheme(hyper::http::uri::Scheme::HTTP)
-        .authority(authority.clone())
-        .path_and_query(
-            pq.cloned()
-                .unwrap_or_else(|| hyper::http::uri::PathAndQuery::from_static("/")),
-        )
-        .build()
-        .unwrap_or_default()
-}
-
 async fn forward<B>(
     ctx: &WorkerCtx,
     snap: &Arc<Snapshot>,
@@ -476,7 +463,7 @@ where
     }
 
     let actives = &shard.host_active[upstream.idx];
-    let host_idx = match ctx.lb.pick(&upstream, actives) {
+    let host_idx = match shard.lb.pick(&upstream, actives) {
         Some(i) => i,
         None => return Err(FwdError::NoHealthyHost),
     };
@@ -484,7 +471,23 @@ where
     actives[host_idx].fetch_add(1, Relaxed);
     shard.host_requests[upstream.idx][host_idx].fetch_add(1, Relaxed);
 
-    let pq = parts.uri.path_and_query().cloned();
+    let pq = parts.uri.path_and_query().cloned()
+        .unwrap_or_else(|| hyper::http::uri::PathAndQuery::from_static("/"));
+    // The low-level Hyper client expects origin-form for HTTP/1 backends.
+    let mut uri = Uri::builder().path_and_query(pq);
+    match upstream.protocol {
+        crate::config::Protocol::Http1 => {
+            parts.version = hyper::Version::HTTP_11;
+            parts.headers.insert(hyper::header::HOST,
+                HeaderValue::from_str(host.authority.as_str()).map_err(|_| FwdError::Backend)?);
+        }
+        crate::config::Protocol::Http2 => {
+            parts.version = hyper::Version::HTTP_2;
+            uri = uri.scheme(if upstream.tls_enabled { "https" } else { "http" })
+                .authority(host.authority.clone());
+        }
+    }
+    parts.uri = uri.build().map_err(|_| FwdError::Backend)?;
     let has_body =
         parts.headers.contains_key("content-length") || parts.headers.contains_key("transfer-encoding");
     let idempotent = matches!(
@@ -494,7 +497,7 @@ where
 
     // Head snapshot for safe retries of bodyless requests.
     let retry_head = if !has_body && idempotent && upstream.retries > 0 {
-        Some((parts.method.clone(), pq.clone(), parts.headers.clone()))
+        Some(parts.clone())
     } else {
         None
     };
@@ -502,33 +505,17 @@ where
     let mut attempt = 0usize;
     let attempts = 1usize + retry_head.as_ref().map(|_| upstream.retries as usize).unwrap_or(0);
 
-    let mut base_req = {
-        parts.uri = make_uri(&host.authority, pq.as_ref());
-        Some(Request::from_parts(parts, body.boxed_unsync()))
-    };
-
+    let mut base_req = Some(Request::from_parts(parts, body.boxed_unsync()));
     let result = loop {
         attempt += 1;
-        let out_req: Request<crate::pool::AnyBody> = match &retry_head {
-            Some((m, p, h)) => {
-                let mut hm = h.clone();
-                if let Some(ip) = &ip {
-                    if let Ok(v) = HeaderValue::from_str(ip) {
-                        hm.insert("x-forwarded-for", v);
-                    }
-                }
-                let uri = make_uri(&host.authority, p.as_ref());
-                Request::builder()
-                    .method(m.clone())
-                    .uri(uri)
-                    .body(
-                        Full::new(Bytes::new())
-                            .map_err(|never: Infallible| match never {})
-                            .boxed_unsync(),
-                    )
-                    .map_err(|_| FwdError::Backend)?
-            }
-            None => base_req.take().expect("base request present exactly once"),
+        let out_req: Request<crate::pool::AnyBody> = match base_req.take() {
+            Some(original) => original,
+            None => Request::from_parts(
+                retry_head.clone().expect("only retry bodyless requests"),
+                Full::new(Bytes::new())
+                    .map_err(|never: Infallible| match never {})
+                    .boxed_unsync(),
+            ),
         };
 
         let fut = {

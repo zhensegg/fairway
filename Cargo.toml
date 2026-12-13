@@ -4,7 +4,7 @@ version = "0.2.0"
 edition = "2021"
 description = "Zhensegg Fairway, a thread-per-core reverse proxy and L4 gateway"
 default-run = "fairway"
-repository = "https://github.com/zhensegg/harbor"
+repository = "https://github.com/zhensegg/fairway"
 
 [dependencies]
 arc-swap = "1"

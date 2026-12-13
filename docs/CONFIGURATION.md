@@ -118,7 +118,23 @@ upstream = "app"
 
 ## Reload and upgrade
 
-Send SIGHUP or `POST /reload` to the admin listener to refresh routes
-and upstreams. Restart for listener or ACME changes. Keep a working copy
-of the previous file for recovery after a failed reload.
+Send SIGHUP or `POST /reload` to refresh routes and upstreams. Both use a
+single lock and persist the accepted TOML before swapping the in-memory
+snapshot. A failed reload keeps the current routes. Changes to listener
+settings, the admin address, ACME, worker count or pool sizes require restart.
+
+On startup Fairway prepares the primary file first. If it is missing,
+invalid or cannot build a snapshot (for example a bad TLS file), Fairway
+tries `<config>.last-good` and logs the recovery. Repair the primary and
+reload it. Fairway never overwrites that file. A port conflict fails startup
+without changing the backup. A valid snapshot does not imply healthy
+applications. Check HTTP responses separately.
+
+The state directory must be writable and private. By default backups sit
+beside the config. Set `FAIRWAY_STATE_DIR` to an existing directory to
+store them there instead. Use a distinct directory per instance when
+filenames coincide. Docker Compose and systemd use `/var/lib/fairway`.
+Backups contain secrets and use mode 0600 on Linux. External certificates
+and keys are not copied. `fairway check` never reads or writes backups.
+
 See [architecture](ARCHITECTURE.md#hot-upgrade) for experimental binary handoff.

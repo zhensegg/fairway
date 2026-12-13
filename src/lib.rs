@@ -2,6 +2,7 @@ pub mod acme;
 pub mod admin;
 pub mod cli;
 pub mod config;
+pub mod config_store;
 pub mod core;
 pub mod health;
 pub mod http3;

@@ -20,7 +20,7 @@ pub struct Config {
     pub routes: Vec<RouteConfig>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct AcmeConfig {
     /// Contact address, e.g. "admin@example.com".
     pub email: String,
@@ -41,7 +41,7 @@ fn default_acme_dir() -> String {
     "data/acme".to_string()
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct Listeners {
     pub http: Listener,
     /// L4 TLS passthrough routers (SNI-based).
@@ -52,7 +52,7 @@ pub struct Listeners {
     pub udp: Vec<UdpListener>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct SniListener {
     pub addr: String,
     /// Fallback target for non-matching/non-TLS traffic.
@@ -61,7 +61,7 @@ pub struct SniListener {
     pub routes: Vec<SniRoute>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct SniRoute {
     /// SNI to match; "*.example.com" suffix wildcards supported.
     pub name: String,
@@ -69,7 +69,7 @@ pub struct SniRoute {
     pub target: String,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct UdpListener {
     pub addr: String,
     /// "host:port" relay target.
@@ -90,7 +90,7 @@ pub struct TunnelConfig {
     pub token: String,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct Listener {
     pub addr: String,
     /// Serve HTTP/2 only (prior knowledge, no TLS). Default: auto HTTP/1.1 (+ h2 via TLS/ALPN).
@@ -104,7 +104,7 @@ pub struct Listener {
     pub tls: Option<TlsConfig>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct TlsConfig {
     pub cert: String,
     pub key: String,
@@ -268,8 +268,12 @@ impl Config {
     /// Shared offline preflight for `check`, startup and live reload.
     pub fn load(path: &str) -> Result<Self, Box<dyn Error>> {
         let s = std::fs::read_to_string(path)?;
+        Self::parse(&s)
+    }
+
+    pub fn parse(s: &str) -> Result<Self, Box<dyn Error>> {
         // TOML's full error includes the source line, which can contain tokens.
-        let cfg: Config = toml::from_str(&s).map_err(|e| match e.span() {
+        let cfg: Config = toml::from_str(s).map_err(|e| match e.span() {
             Some(span) => {
                 let line = s.as_bytes()[..span.start]
                     .iter()

@@ -15,7 +15,9 @@ RestartSec=2
 LimitNOFILE=1048576
 MemoryDenyWriteExecute=true
 ProtectSystem=strict
-ReadWritePaths=/etc/fairway
+StateDirectory=fairway
+StateDirectoryMode=0700
+Environment=FAIRWAY_STATE_DIR=/var/lib/fairway
 NoNewPrivileges=true
 
 [Install]

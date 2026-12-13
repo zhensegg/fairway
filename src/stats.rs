@@ -21,6 +21,8 @@ fn bucket_upper(b: usize) -> u64 {
 /// Per-worker stats shard. Each field is written by exactly one worker thread,
 /// so atomics are uncontended; the admin thread only reads them.
 pub struct Shard {
+    // Route indices change when an upstream is added or removed on reload.
+    pub lb: crate::lb::LbLocal,
     pub requests: AtomicU64,
     pub errors: AtomicU64,
     pub in_flight: AtomicI64,
@@ -32,6 +34,7 @@ pub struct Shard {
 impl Shard {
     pub fn new(topology: &[usize]) -> Self {
         Self {
+            lb: crate::lb::LbLocal::new(topology.len()),
             requests: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             in_flight: AtomicI64::new(0),

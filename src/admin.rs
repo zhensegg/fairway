@@ -15,6 +15,8 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::core::{Core, SharedSnap, Snapshot};
+use crate::config::Config;
+use crate::config_store::Store;
 use crate::stats::{Registry, LAT_BUCKETS};
 use crate::worker::{BoxError, DynBody, ACTIVE_CONNS};
 
@@ -22,25 +24,53 @@ use crate::worker::{BoxError, DynBody, ACTIVE_CONNS};
 #[derive(Clone)]
 pub struct AdminCtx {
     pub snap: SharedSnap,
-    pub config_path: String,
-    pub workers: usize,
-    pub tls_front: Option<Arc<crate::tlsfront::TlsFrontend>>,
-    pub lock: Arc<Mutex<()>>,
+    store: Arc<Store>,
+    initial: Arc<Config>,
+    lock: Arc<Mutex<()>>,
 }
 
 impl AdminCtx {
-    pub fn reload(&self) -> Result<(), String> {
-        let _g = self.lock.lock().unwrap();
-        let cfg = crate::config::Config::load(&self.config_path).map_err(|e| e.to_string())?;
-        let fresh = crate::core::build_snapshot(&cfg, self.workers, 0, self.tls_front.clone())?;
+    pub fn new(snap: SharedSnap, store: Store, initial: &Config) -> Self {
+        Self {
+            snap,
+            store: Arc::new(store),
+            initial: Arc::new(initial.clone()),
+            lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub async fn reload(&self) -> Result<(), String> {
+        let ctx = self.clone();
+        tokio::task::spawn_blocking(move || ctx.apply())
+            .await
+            .map_err(|e| format!("reload task failed: {e}"))?
+    }
+
+    fn apply(&self) -> Result<(), String> {
+        let _guard = self.lock.lock().map_err(|_| "reload lock poisoned")?;
+        let (cfg, bytes) = Store::read(&self.store.primary)?;
+        let old = &self.initial;
+        if cfg.listeners != old.listeners
+            || cfg.admin.addr != old.admin.addr
+            || cfg.acme != old.acme
+            || cfg.global.workers != old.global.workers
+            || cfg.global.pool_max_idle != old.global.pool_max_idle
+            || cfg.global.pool_idle_timeout_secs != old.global.pool_idle_timeout_secs
+        {
+            return Err("listener, ACME, worker or pool changes require a restart".into());
+        }
+        let current = self.snap.load_full();
+        let tls = if cfg.acme.is_some() { current.core.tls.clone() } else { None };
+        let fresh = crate::core::build_snapshot(&cfg, current.registry.shards.len(), 0, tls)?;
+        self.store.save(&bytes)?;
         self.snap.store(Arc::new(fresh));
-        tracing::info!(target: "fairway", "config reloaded from {}", self.config_path);
+        tracing::info!(target: "fairway", "config reloaded from {}", self.store.primary.display());
         Ok(())
     }
 }
 
 pub async fn run_admin(
-    mut ctx: AdminCtx,
+    ctx: AdminCtx,
     std_listener: std::net::TcpListener,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), BoxError> {
@@ -126,7 +156,7 @@ async fn admin_handle(ctx: AdminCtx, req: Request<Incoming>) -> Response<DynBody
             ok(s, "application/json")
         }
         (&Method::GET, "/metrics") => ok(render_prometheus(core, &snap.registry).into_bytes(), "text/plain; version=0.0.4"),
-        (&Method::POST, "/reload") => match ctx.reload() {
+        (&Method::POST, "/reload") => match ctx.reload().await {
             Ok(()) => ok(b"reloaded\n".to_vec(), "text/plain"),
             Err(e) => Response::builder()
                 .status(StatusCode::INTERNAL_SERVER_ERROR)

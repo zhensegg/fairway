@@ -6,12 +6,13 @@ The default `fairway` binary uses Tokio and Hyper. The optional
 `fairway-uring` binary is an experimental Linux HTTP/1.1 engine.
 
 **Status: experimental.** Use a test server. Automatic certificate
-issuance and renewal, restart recovery and binary handoff still need work.
+issuance and renewal and binary handoff still need work.
+See [recovery](docs/CONFIGURATION.md#reload-and-upgrade) for state storage.
 
 ## Run the demo
 
 ```sh
-git clone https://github.com/zhensegg/harbor.git fairway
+git clone https://github.com/zhensegg/fairway.git
 cd fairway
 docker compose up -d --build
 curl http://127.0.0.1:8080/api/x

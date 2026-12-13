@@ -2,3 +2,8 @@ target/
 *.log
 *.ps1
 .git/
+nul
+*.last-good*
+*.pem
+docs/
+data/

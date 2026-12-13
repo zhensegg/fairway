@@ -7,8 +7,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use fairway::admin::AdminCtx;
-use fairway::core;
-use fairway::lb::LbLocal;
+use fairway::config_store::{Boot, Store};
 
 use proxy::Shared;
 
@@ -20,7 +19,7 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
-    let Some((config_path, cfg)) = fairway::cli::startup(env!("CARGO_BIN_NAME"))? else {
+    let Some(config_path) = fairway::cli::startup(env!("CARGO_BIN_NAME"))? else {
         return Ok(());
     };
 
@@ -28,43 +27,53 @@ fn run() -> Result<(), String> {
         .install_default()
         .map_err(|e| format!("crypto provider: {e:?}"))?;
 
-    let workers = std::env::var("FAIRWAY_WORKERS")
+    let worker_override = std::env::var("FAIRWAY_WORKERS")
         .or_else(|_| std::env::var("HYO_WORKERS"))
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or_else(|| {
-            if cfg.global.workers > 0 {
-                cfg.global.workers
-            } else {
-                std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
-            }
-        });
-
-    let n_upstreams = cfg.upstreams.len();
+        .filter(|v| *v > 0);
+    let Boot { store, config: cfg, workers, snapshot, pending } =
+        Store::new(&config_path)?.boot(worker_override, false)?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
 
-    // TLS frontend for the shared resolver (static or ACME-managed).
-    let tls_front = match &cfg.acme {
-        Some(ac) => {
-            let f = fairway::tlsfront::dynamic_frontend()?;
-            handles.push(fairway::acme::spawn_manager(
-                ac.clone(),
-                f.resolver.clone(),
-                shutdown_rx.clone(),
-            ));
-            Some(f)
-        }
-        None => match &cfg.listeners.http.tls {
-            Some(t) => Some(fairway::tlsfront::static_frontend(&t.cert, &t.key)?),
-            None => None,
-        },
-    };
+    // ---- listeners ----
+    let mut http_listeners: Vec<std::net::TcpListener> = Vec::new();
+    for _ in 0..workers {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let sa: std::net::SocketAddr = cfg
+            .listeners
+            .http
+            .addr
+            .parse()
+            .map_err(|e: std::net::AddrParseError| e.to_string())?;
+        let domain = if sa.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 };
+        let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP)).map_err(|e| e.to_string())?;
+        sock.set_reuse_port(true).map_err(|e| e.to_string())?;
+        sock.bind(&sa.into()).map_err(|e| e.to_string())?;
+        sock.listen(4096).map_err(|e| e.to_string())?;
+        let l: std::net::TcpListener = sock.into();
+        l.set_nonblocking(true).map_err(|e| e.to_string())?;
+        http_listeners.push(l);
+    }
 
-    let snapshot = core::build_snapshot(&cfg, workers, 0, tls_front.clone())?;
-    let snap_shared: core::SharedSnap = Arc::new(ArcSwap::from_pointee(snapshot));
+    let admin_std_listener = {
+        let l = std::net::TcpListener::bind(&cfg.admin.addr).map_err(|e| e.to_string())?;
+        l.set_nonblocking(true).map_err(|e| e.to_string())?;
+        l
+    };
+    if let Some(bytes) = pending {
+        store.save(&bytes)?;
+    }
+    let tls_front = snapshot.core.tls.clone();
+    if let (Some(ac), Some(front)) = (&cfg.acme, &tls_front) {
+        handles.push(fairway::acme::spawn_manager(
+            ac.clone(), front.resolver.clone(), shutdown_rx.clone(),
+        ));
+    }
+    let snap_shared = Arc::new(ArcSwap::from_pointee(snapshot));
+    let admin = AdminCtx::new(snap_shared.clone(), store, &cfg);
 
     eprintln!(
         "[fairway-uring] config: {} upstream(s), {} route(s), {} worker thread(s) (monoio/io_uring)",
@@ -104,19 +113,8 @@ fn run() -> Result<(), String> {
     }
 
     // Admin (+ hot reload endpoint): bind here, serve on its own thread.
-    let admin_std_listener = {
-        let l = std::net::TcpListener::bind(&cfg.admin.addr).map_err(|e| e.to_string())?;
-        l.set_nonblocking(true).map_err(|e| e.to_string())?;
-        l
-    };
     {
-        let admin_ctx = AdminCtx {
-            snap: snap_shared.clone(),
-            config_path: config_path.clone(),
-            workers,
-            tls_front: tls_front.clone(),
-            lock: Arc::new(std::sync::Mutex::new(())),
-        };
+        let admin_ctx = admin.clone();
         let shutdown = shutdown_rx.clone();
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -134,13 +132,7 @@ fn run() -> Result<(), String> {
     // SIGHUP -> reload (unix).
     #[cfg(unix)]
     {
-        let admin_ctx = AdminCtx {
-            snap: snap_shared.clone(),
-            config_path: config_path.clone(),
-            workers,
-            tls_front: tls_front.clone(),
-            lock: Arc::new(std::sync::Mutex::new(())),
-        };
+        let admin_ctx = admin.clone();
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -153,7 +145,7 @@ fn run() -> Result<(), String> {
                         Err(_) => return,
                     };
                 while sig.recv().await.is_some() {
-                    if let Err(e) = admin_ctx.reload() {
+                    if let Err(e) = admin_ctx.reload().await {
                         eprintln!("[fairway-uring] SIGHUP reload failed: {e}");
                     }
                 }
@@ -161,28 +153,7 @@ fn run() -> Result<(), String> {
         });
     }
 
-    // ---- listeners ----
-    let mut http_listeners: Vec<std::net::TcpListener> = Vec::new();
-    for _ in 0..workers {
-        use socket2::{Domain, Protocol, Socket, Type};
-        let sa: std::net::SocketAddr = cfg
-            .listeners
-            .http
-            .addr
-            .parse()
-            .map_err(|e: std::net::AddrParseError| e.to_string())?;
-        let domain = if sa.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 };
-        let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP)).map_err(|e| e.to_string())?;
-        sock.set_reuse_port(true).map_err(|e| e.to_string())?;
-        sock.bind(&sa.into()).map_err(|e| e.to_string())?;
-        sock.listen(4096).map_err(|e| e.to_string())?;
-        let l: std::net::TcpListener = sock.into();
-        l.set_nonblocking(true).map_err(|e| e.to_string())?;
-        http_listeners.push(l);
-    }
-
     for (i, l) in http_listeners.into_iter().enumerate() {
-        let shared_tls_front = tls_front.clone();
         let snap = snap_shared.clone();
         let stop = stop_flag.clone();
         let max_idle = cfg.global.pool_max_idle;
@@ -193,7 +164,6 @@ fn run() -> Result<(), String> {
                 snap,
                 shard_idx: i,
                 shutdown: stop,
-                lb: LbLocal::new(n_upstreams),
                 pools: std::cell::RefCell::new(HashMap::new()),
                 max_idle,
                 idle_timeout,

@@ -11,7 +11,7 @@ use monoio::io::{AsyncReadRent, AsyncWriteRent, AsyncWriteRentExt, Split, Splita
 use monoio::net::TcpStream;
 use monoio_rustls::{TlsAcceptor as MonoAcceptor, TlsConnector as MonoConnector};
 
-use fairway::lb::{Host, LbLocal};
+use fairway::lb::Host;
 
 fn nc() -> std::io::Error {
     std::io::Error::from(std::io::ErrorKind::NotConnected)
@@ -24,7 +24,6 @@ pub struct Shared {
     pub snap: fairway::core::SharedSnap,
     pub shard_idx: usize,
     pub shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub lb: LbLocal,
     pub pools: RefCell<HashMap<SocketAddr, VecDeque<(CliIo, Instant)>>>,
     pub max_idle: usize,
     pub idle_timeout: std::time::Duration,
@@ -599,7 +598,7 @@ async fn forward_inner(
     };
     let shard = &snap.registry.shards[sh.shard_idx];
     let actives = &shard.host_active[up.idx];
-    let Some(host_idx) = sh.lb.pick(up, actives) else {
+    let Some(host_idx) = shard.lb.pick(up, actives) else {
         write_error(down, 503, "no healthy upstream host").await?;
         return Ok(true);
     };
@@ -733,7 +732,8 @@ async fn run_exchange(
                     } else {
                         let mut content_length: Option<u64> = None;
                         let mut chunked = false;
-                        let mut resp_close = false;
+                        // HTTP/1.0 backends normally close the socket after each response.
+                        let mut resp_close = resp.version == Some(0);
                         for h in resp.headers {
                             let name = h.name.as_bytes();
                             let val = h.value;

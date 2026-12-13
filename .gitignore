@@ -2,3 +2,5 @@
 *.log
 *.pem
 smoke_*.txt
+*.last-good
+*.last-good.tmp.*
