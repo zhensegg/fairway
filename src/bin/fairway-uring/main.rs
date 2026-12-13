@@ -39,6 +39,17 @@ fn run() -> Result<(), String> {
         snapshot,
         pending,
     } = Store::new(&config_path)?.boot(worker_override, false)?;
+    let logs = tracing_subscriber::fmt()
+        .with_target(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        );
+    if cfg.global.log_format == "json" {
+        logs.json().init();
+    } else {
+        logs.init();
+    }
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();

@@ -5,8 +5,10 @@ One TOML file configures routes, upstreams, TLS and health checks.
 The default `fairway` binary uses Tokio and Hyper. The optional
 `fairway-uring` binary is an experimental Linux HTTP/1.1 engine.
 
-**Status: experimental.** Use a test server. Automatic certificate
-issuance and renewal and binary handoff still need work.
+**Status: experimental.** Use a test server. [Automatic HTTPS](docs/CONFIGURATION.md#acme)
+issues and renews a certificate per domain. CI exercises the full ACME
+flow against Pebble. Test your public DNS and port mapping with staging first.
+Binary handoff remains experimental.
 See [recovery](docs/CONFIGURATION.md#reload-and-upgrade) for state storage.
 
 ## Run the demo

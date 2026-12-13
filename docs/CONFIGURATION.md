@@ -71,19 +71,77 @@ trusted_proxies        = ["10.0.0.0/8"]  # IPv4 CIDRs; XFF from these is trusted
 
 ## acme
 
-Automatic Let's Encrypt (TLS-ALPN-01). Overrides `listeners.http.tls`.
+Fairway requests a separate certificate and key for each configured DNS
+name. It learns names from `routes.host`, never from incoming connections.
+Use either `[acme]` or static `[listeners.http.tls]`.
+
+Point every public A/AAAA record at this instance and forward **TCP 443**
+directly to the TLS listener. The validation handshake must reach Fairway
+with its original SNI and ALPN. For Docker, publish `443:8443` and mount
+the configuration and a persistent state volume. The demo Compose file
+only exposes HTTP by default. UDP on 443 is optional for HTTP/3.
+
+Start with this example. Replace both domains, the email and the app addresses.
 
 ```toml
+[listeners.http]
+addr = "0.0.0.0:8443"
+[admin]
+addr = "127.0.0.1:9999"
 [acme]
-email       = "you@example.com"
-domains     = ["edge.example.com"]
-staging     = false                 # true -> LE staging endpoint
-storage_dir = "data/acme"
-# directory_url = ""                  # optional: private CA / pebble
+email = "you@example.com"
+staging = true
+
+[[upstreams]]
+name = "web"
+hosts = ["127.0.0.1:3000"]
+[[upstreams]]
+name = "api"
+hosts = ["127.0.0.1:4000"]
+[[routes]]
+host = "example.com"
+path = "/"
+upstream = "web"
+[[routes]]
+host = "api.example.com"
+path = "/"
+upstream = "api"
 ```
 
-ACME is experimental. Issuance and renewal still require fixes and
-end-to-end testing. Use static certificates for now.
+1. Run `fairway check config.toml`, then start Fairway. Check logs for
+   `acme: installed certificate` for each name. Staging certificates are
+   intentionally untrusted by browsers.
+2. Set `staging = false` and restart to request publicly trusted certificates.
+   Production is the default when `staging` is omitted. Each API directory
+   has separate credentials and certificates.
+3. Add or remove a route and reload. New names start issuance asynchronously.
+   A successful reload confirms configuration acceptance. Verify each site
+   over HTTPS after issuance. Unknown names and names awaiting their first
+   certificate fail the TLS handshake. Removing a name stops serving its
+   certificate on new handshakes and cancels renewal.
+
+For path-only routing set `domains = ["example.com", "api.example.com"]`
+under `[acme]`. An explicit nonempty list must include every route host.
+Update it when changing routes. TLS-ALPN-01 supports exact DNS names here.
+Wildcards and IP addresses are rejected. There is no port 80 redirect.
+
+Renewal starts with a third of the actual lifetime remaining, or half for
+certificates valid up to ten days. Failed orders retry with exponential
+backoff, starting at one minute and capped at an hour. The previous key
+stays available until expiry. A failure on one site does not block the others.
+
+Keep `storage_dir` private, writable and persistent. It defaults to
+`$FAIRWAY_STATE_DIR/acme` (`/var/lib/fairway/acme` with Docker or systemd),
+otherwise `data/acme`. Preserve this directory across upgrades. The account
+and each combined certificate/key PEM are written atomically with mode
+0600 on Linux. An old account in that directory is imported if the CA
+matches. Legacy shared certificates are reissued individually. For a private
+CA set `directory_url` to its HTTPS directory and optionally `ca_root` to a
+PEM trust anchor for that API. Omit `staging` with custom directories.
+
+CI runs `python3 tests/acme.py` with Pebble and pebble-challtestsrv on
+loopback. It verifies challenge validation, separate certificates, reload,
+renewal and recovery without contacting a public CA.
 
 ## tunnel
 
@@ -145,15 +203,16 @@ Duplicate routes and mixed scoped/unscoped rules are rejected.
 Omit `host` everywhere for the original path-only mode.
 
 Fairway routes by HTTP Host or :authority after TLS negotiation.
-For HTTPS use one static certificate covering all configured names.
-L4 SNI passthrough is separate. This does not provision certificates.
+For HTTPS use [automatic certificates](#acme) or a static certificate
+covering all configured names. L4 SNI passthrough is separate.
 
 ## Reload and upgrade
 
 Send SIGHUP or `POST /reload` to refresh routes and upstreams. Both use a
 single lock and persist the accepted TOML before swapping the in-memory
 snapshot. A failed reload keeps the current routes. Changes to listener
-settings, the admin address, ACME, worker count or pool sizes require restart.
+settings, the admin address, ACME settings other than the domain list,
+worker count or pool sizes require restart.
 
 On startup Fairway prepares the primary file first. If it is missing,
 invalid or cannot build a snapshot (for example a bad TLS file), Fairway

@@ -52,7 +52,11 @@ impl AdminCtx {
         let old = &self.initial;
         if cfg.listeners != old.listeners
             || cfg.admin.addr != old.admin.addr
-            || cfg.acme != old.acme
+            || match (&cfg.acme, &old.acme) {
+                (Some(new), Some(old)) => !new.same_settings(old),
+                (None, None) => false,
+                _ => true,
+            }
             || cfg.global.workers != old.global.workers
             || cfg.global.pool_max_idle != old.global.pool_max_idle
             || cfg.global.pool_idle_timeout_secs != old.global.pool_idle_timeout_secs
@@ -67,6 +71,9 @@ impl AdminCtx {
         };
         let fresh = crate::core::build_snapshot(&cfg, current.registry.shards.len(), 0, tls)?;
         self.store.save(&bytes)?;
+        if let (Some(acme), Some(front)) = (&cfg.acme, &fresh.core.tls) {
+            crate::acme::reconfigure(acme, &front.resolver);
+        }
         self.snap.store(Arc::new(fresh));
         tracing::info!(target: "fairway", "config reloaded from {}", self.store.primary.display());
         Ok(())

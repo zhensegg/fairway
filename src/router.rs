@@ -20,7 +20,7 @@ pub struct Router {
 }
 
 // ASCII DNS names only. Accept an optional root dot, never an empty label.
-fn domain(name: &str) -> Result<&str, InvalidHost> {
+pub(crate) fn domain(name: &str) -> Result<&str, InvalidHost> {
     let name = name.strip_suffix('.').unwrap_or(name);
     if name.len() > 253
         || name.split('.').any(|label| {

@@ -55,11 +55,7 @@ impl Store {
                     std::thread::available_parallelism().map_or(4, usize::from)
                 }
             });
-            let tls = cfg
-                .acme
-                .as_ref()
-                .map(|_| crate::tlsfront::dynamic_frontend())
-                .transpose()?;
+            let tls = cfg.acme.as_ref().map(crate::acme::frontend).transpose()?;
             let extra = usize::from(supports_h3 && cfg.listeners.http.http3);
             let snapshot = build_snapshot(&cfg, workers, extra, tls)?;
             Ok::<_, String>((cfg, bytes, workers, snapshot))
@@ -88,56 +84,57 @@ impl Store {
     }
 
     pub fn save(&self, bytes: &str) -> Result<(), String> {
-        self.replace(bytes.as_bytes())
+        atomic_write(&self.backup, bytes.as_bytes())
             .map_err(|e| format!("cannot persist {}: {e}", self.backup.display()))
     }
+}
 
-    fn replace(&self, bytes: &[u8]) -> io::Result<()> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        // A killed container may leave a temporary file and restart with the same PID.
-        let (tmp, mut file) = loop {
-            let mut name = self.backup.as_os_str().to_owned();
-            name.push(format!(
-                ".tmp.{}.{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            let tmp = PathBuf::from(name);
-            match options.open(&tmp) {
-                Ok(file) => break (tmp, file),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        };
-        let result = (|| {
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp, &self.backup)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        result?;
-        // Rename already committed. Keep memory in sync even if directory fsync fails.
-        #[cfg(unix)]
-        if let Some(dir) = self.backup.parent() {
-            let dir = if dir.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                dir
-            };
-            if let Err(e) = fs::File::open(dir).and_then(|d| d.sync_all()) {
-                eprintln!("[fairway] backup directory sync failed: {e}");
-            }
-        }
-        Ok(())
+/// Atomically replace one private state file, including its permissions.
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    // A killed container may leave a temporary file and restart with the same PID.
+    let (tmp, mut file) = loop {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(
+            ".tmp.{}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let tmp = PathBuf::from(name);
+        match options.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result?;
+    // Rename already committed. Keep memory in sync even if directory fsync fails.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        if let Err(e) = fs::File::open(dir).and_then(|d| d.sync_all()) {
+            eprintln!("[fairway] backup directory sync failed: {e}");
+        }
+    }
+    Ok(())
 }

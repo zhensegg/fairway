@@ -199,6 +199,8 @@ upstream="b"
         cert, config = self.tls_config()
         self.conf.write_text(config)
         self.start()
+        # An idle listener must still accept the next CA validation or browser.
+        time.sleep(0.65)
         versions = ["1.1"] if BIN.name.endswith("-uring") else ["1.1", "2"]
         for version in versions:
             for name, result in [("a.test", "A/|200"), ("b.test", "B/|200"), ("unknown.test", "no route|404")]:

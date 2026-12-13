@@ -327,7 +327,6 @@ dependencies = [
  "passfd",
  "quinn",
  "rcgen 0.13.2",
- "ring",
  "rustls",
  "rustls-native-certs",
  "rustls-pemfile",
@@ -340,6 +339,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "x509-parser",
 ]
 
 [[package]]

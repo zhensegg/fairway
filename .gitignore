@@ -1,6 +1,10 @@
 /target
 *.log
 *.pem
+account.json
+account.json.tmp.*
+*.pem.tmp.*
+__pycache__/
 smoke_*.txt
 *.last-good
 *.last-good.tmp.*

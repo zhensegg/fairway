@@ -151,7 +151,7 @@ pub async fn run_worker(
                 match tokio::time::timeout(timeout, acceptor.accept(stream)).await {
                     Ok(Ok(s)) => {
                         let alpn = s.get_ref().1.alpn_protocol();
-                        if alpn != Some(b"tlsalpn") {
+                        if alpn != Some(crate::tlsfront::ACME_ALPN) {
                             let h2 = alpn == Some(b"h2");
                             serve_conn(ServerIo::Tls(Box::new(s)), ctx, h2).await;
                         }

@@ -50,7 +50,7 @@ impl Shared {
             cache.pin = Some(snap.core.clone());
             cache.server = snap.core.tls.as_ref().map(|front| {
                 let mut sc = front.config.as_ref().clone();
-                sc.alpn_protocols = vec![b"http/1.1".to_vec()];
+                sc.alpn_protocols.retain(|p| p != b"h2");
                 Arc::new(sc)
             });
             cache.clients.clear();
@@ -946,18 +946,21 @@ async fn pump_duplex(down: SrvIo, up: CliIo) {
 // ---------- accept / serve ----------
 
 pub async fn accept_loop(listener: monoio::net::TcpListener, shared: Rc<Shared>) {
+    // Keep the submitted accept alive across shutdown polls. Dropping the
+    // future every 200ms can discard the first connection after an idle spell.
+    let shutdown = async {
+        while !shared.shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+            monoio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    };
+    let mut shutdown = std::pin::pin!(shutdown);
     loop {
         let accepted = monoio::select! {
             r = listener.accept() => match r {
                 Ok(x) => x,
                 Err(_) => continue,
             },
-            _ = monoio::time::sleep(std::time::Duration::from_millis(200)) => {
-                if shared.shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-                    break;
-                }
-                continue;
-            }
+            _ = &mut shutdown => break,
         };
         let (s, peer) = accepted;
         let _ = s.set_nodelay(true);
@@ -969,6 +972,12 @@ pub async fn accept_loop(listener: monoio::net::TcpListener, shared: Rc<Shared>)
                     Some(sc) => {
                         let acceptor = MonoAcceptor::from(sc);
                         match acceptor.accept(s).await {
+                            Ok(t)
+                                if t.alpn_protocol().as_deref()
+                                    == Some(fairway::tlsfront::ACME_ALPN) =>
+                            {
+                                return
+                            }
                             Ok(t) => Conn::<SrvIo>::from_tls(t),
                             Err(e) => {
                                 tracing::debug!(target: "fairway", "tls handshake failed: {e}");

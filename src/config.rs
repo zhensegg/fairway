@@ -8,7 +8,7 @@ pub struct Config {
     pub admin: Admin,
     #[serde(default)]
     pub global: Global,
-    /// ACME automatic TLS (Let's Encrypt / compatible). Overrides listeners.http.tls.
+    /// ACME automatic TLS (Let's Encrypt / compatible).
     #[serde(default)]
     pub acme: Option<AcmeConfig>,
     /// Authenticated CONNECT tunnel ingress.
@@ -21,10 +21,12 @@ pub struct Config {
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct AcmeConfig {
     /// Contact address, e.g. "admin@example.com".
     pub email: String,
-    /// DNS names to issue certificates for.
+    /// Explicit allowlist, or use exact route hosts when omitted.
+    #[serde(default)]
     pub domains: Vec<String>,
     /// Use Let's Encrypt staging endpoint.
     #[serde(default)]
@@ -35,10 +37,63 @@ pub struct AcmeConfig {
     /// Override directory URL (private CA / pebble).
     #[serde(default)]
     pub directory_url: Option<String>,
+    /// PEM trust anchor for a private ACME API.
+    #[serde(default)]
+    pub ca_root: Option<String>,
 }
 
 fn default_acme_dir() -> String {
-    "data/acme".to_string()
+    std::env::var_os("FAIRWAY_STATE_DIR").map_or_else(
+        || "data/acme".into(),
+        |d| {
+            std::path::PathBuf::from(d)
+                .join("acme")
+                .to_string_lossy()
+                .into_owned()
+        },
+    )
+}
+
+impl AcmeConfig {
+    pub(crate) fn same_settings(&self, other: &Self) -> bool {
+        self.email == other.email
+            && self.staging == other.staging
+            && self.storage_dir == other.storage_dir
+            && self.directory_url == other.directory_url
+            && self.ca_root == other.ca_root
+    }
+
+    fn names(&self, routes: &[RouteConfig]) -> Result<Vec<String>, String> {
+        use std::collections::BTreeSet;
+        let normalize = |name: &str| {
+            let name =
+                crate::router::domain(name).map_err(|_| "[acme]: expected an exact DNS name")?;
+            if !name.contains('.')
+                || name.parse::<std::net::IpAddr>().is_ok()
+                || rustls::pki_types::DnsName::try_from(name).is_err()
+            {
+                return Err("[acme]: expected a DNS name, not an IP or a single label");
+            }
+            Ok(name.to_ascii_lowercase())
+        };
+        let mut names = BTreeSet::new();
+        for name in &self.domains {
+            if !names.insert(normalize(name)?) {
+                return Err("[acme]: duplicate domain".into());
+            }
+        }
+        for host in routes.iter().filter_map(|r| r.host.as_deref()) {
+            let name = normalize(host)?;
+            if !self.domains.is_empty() && !names.contains(&name) {
+                return Err(format!("[acme]: route host {name} missing from domains"));
+            }
+            names.insert(name);
+        }
+        if names.is_empty() {
+            return Err("[acme]: specify domains or use routes with host".into());
+        }
+        Ok(names.into_iter().collect())
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq)]
@@ -278,7 +333,7 @@ impl Config {
 
     pub fn parse(s: &str) -> Result<Self, Box<dyn Error>> {
         // TOML's full error includes the source line, which can contain tokens.
-        let cfg: Config = toml::from_str(s).map_err(|e| match e.span() {
+        let mut cfg: Config = toml::from_str(s).map_err(|e| match e.span() {
             Some(span) => {
                 let line = s.as_bytes()[..span.start]
                     .iter()
@@ -290,6 +345,9 @@ impl Config {
             None => "invalid TOML or configuration value".to_owned(),
         })?;
         cfg.validate()?;
+        if let Some(acme) = &mut cfg.acme {
+            acme.domains = acme.names(&cfg.routes)?;
+        }
         Ok(cfg)
     }
 
@@ -313,8 +371,22 @@ impl Config {
             );
         }
         if let Some(acme) = &self.acme {
-            if acme.domains.is_empty() {
-                return Err("[acme]: domains must not be empty".into());
+            if self.listeners.http.tls.is_some() {
+                return Err("[acme] and listeners.http.tls are mutually exclusive".into());
+            }
+            acme.names(&self.routes)?;
+            if acme.storage_dir.trim().is_empty() {
+                return Err("[acme]: storage_dir cannot be empty".into());
+            }
+            if let Some(url) = &acme.directory_url {
+                let uri = url
+                    .parse::<hyper::Uri>()
+                    .map_err(|_| "[acme]: invalid directory_url")?;
+                if uri.scheme_str() != Some("https") || uri.host().is_none() || acme.staging {
+                    return Err("[acme]: use an HTTPS directory_url without staging".into());
+                }
+            } else if acme.ca_root.is_some() {
+                return Err("[acme]: ca_root requires directory_url".into());
             }
             if !acme.email.contains('@') {
                 return Err(format!("[acme]: email {:?} looks invalid", acme.email).into());

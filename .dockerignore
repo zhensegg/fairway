@@ -5,5 +5,7 @@ target/
 nul
 *.last-good*
 *.pem
+*.pem.tmp.*
+account.json*
 docs/
 data/

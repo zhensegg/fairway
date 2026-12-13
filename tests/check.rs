@@ -124,6 +124,60 @@ fn parse_error_does_not_echo_token_line() {
 }
 
 #[test]
+fn acme_can_derive_domain_list_offline() {
+    let derived = format!("{CONFIG}\nhost='A.Test.'\n[[routes]]\nhost='a.test'\npath='/api'\nupstream='app'\n[acme]\nemail='admin@example.test'");
+    assert!(check(&derived).status.success());
+    let cfg = fairway::config::Config::parse(&derived).unwrap();
+    assert_eq!(cfg.acme.unwrap().domains, ["a.test"]);
+    rejects(
+        &format!("{derived}\ndomains=['b.test']"),
+        "missing from domains",
+    );
+    assert!(check(&format!("{derived}\ndomains=['a.test','b.test']"))
+        .status
+        .success());
+}
+
+#[test]
+fn acme_rejects_bad_names_and_conflicting_sources() {
+    let acme = format!("{CONFIG}\n[acme]\nemail='admin@example.test'");
+    rejects(&acme, "specify domains");
+    for name in [
+        "*.example.test",
+        "127.0.0.1",
+        "localhost",
+        "../file",
+        "a.test:80",
+        "",
+    ] {
+        rejects(&format!("{acme}\ndomains=['{name}']"), "[acme]");
+    }
+    rejects(
+        &format!("{acme}\ndomains=['a.test','A.Test.']"),
+        "duplicate domain",
+    );
+    let site = format!("{acme}\ndomains=['a.test']");
+    assert!(check(&site).status.success());
+    rejects(&format!("{site}\nstagging=true"), "invalid TOML");
+    rejects(
+        &format!("{site}\ndirectory_url='http://insecure.test'"),
+        "HTTPS",
+    );
+    rejects(
+        &format!("{site}\nca_root='ca.pem'"),
+        "requires directory_url",
+    );
+    rejects(
+        &format!("{site}\ndirectory_url='https://ca.test'\nstaging=true"),
+        "without staging",
+    );
+    rejects(
+        &format!("{site}\n[listeners.http.tls]\ncert='c'\nkey='k'"),
+        "mutually exclusive",
+    );
+}
+
+#[test]
 fn version_and_argument_handling() {
     let out = Command::new(BIN).arg("--version").output().unwrap();
     assert!(out.status.success());
