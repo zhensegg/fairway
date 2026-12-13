@@ -155,6 +155,14 @@ upstream="b"
         self.assertEqual(request(self.http, "/", "a.test:bad")[0], 400)
         self.assertEqual(request(self.http, "http://b.test/", "a.test")[0], 400)
 
+    def test_one_worker_serves_other_site_during_keepalive(self):
+        self.conf.write_text(self.sites.replace("workers = 2", "workers = 1"))
+        self.start()
+        with socket.create_connection(("127.0.0.1", self.http), timeout=3) as idle:
+            idle.sendall(b"GET / HTTP/1.1\r\nHost: a.test\r\nConnection: keep-alive\r\n\r\n")
+            self.assertIn(b"200", idle.recv(512))
+            self.assertEqual(request(self.http, "/", "b.test"), (200, "B/"))
+
     def test_live_site_changes_survive_restart(self):
         self.start()
         self.conf.write_text(self.sites)

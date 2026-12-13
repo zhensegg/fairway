@@ -131,30 +131,34 @@ pub async fn run_worker(
 
         let snap = ctx.snap.load();
         let core = &snap.core;
-        if ConnGuard::acquire(core.max_conns).is_none() {
+        let Some(guard) = ConnGuard::acquire(core.max_conns) else {
             tracing::warn!(target: "fairway", "connection limit {} reached, dropping", core.max_conns);
             drop(stream);
             continue;
-        }
-
-        if let Some(front) = &core.tls {
-            let acceptor = tokio_rustls::TlsAcceptor::from(front.config.clone());
-            match acceptor.accept(stream).await {
-                Ok(s) => {
-                    let alpn = s.get_ref().1.alpn_protocol().map(|a| a.to_vec());
-                    if alpn.as_deref() == Some(b"tlsalpn") {
-                        // ACME TLS-ALPN-01 validation conn: handshake already served by the resolver.
-                        continue;
+        };
+        let tls = core.tls.as_ref().map(|front| front.config.clone());
+        let timeout = core.header_read_timeout;
+        let ctx = ctx.clone();
+        // A persistent connection for one site must not stall other sites on this worker.
+        tokio::spawn(async move {
+            let _guard = guard;
+            if let Some(config) = tls {
+                let acceptor = tokio_rustls::TlsAcceptor::from(config);
+                match tokio::time::timeout(timeout, acceptor.accept(stream)).await {
+                    Ok(Ok(s)) => {
+                        let alpn = s.get_ref().1.alpn_protocol();
+                        if alpn != Some(b"tlsalpn") {
+                            let h2 = alpn == Some(b"h2");
+                            serve_conn(ServerIo::Tls(s), ctx, h2).await;
+                        }
                     }
-                    serve_conn(ServerIo::Tls(s), ctx.clone(), alpn.as_deref() == Some(b"h2")).await;
+                    Ok(Err(e)) => tracing::debug!(target: "fairway", "tls handshake failed: {e}"),
+                    Err(_) => tracing::debug!(target: "fairway", "tls handshake timed out"),
                 }
-                Err(e) => {
-                    tracing::debug!(target: "fairway", "tls handshake failed: {e}");
-                }
+            } else {
+                serve_conn(ServerIo::Plain(stream), ctx, false).await;
             }
-        } else {
-            serve_conn(ServerIo::Plain(stream), ctx.clone(), false).await;
-        }
+        });
     }
     Ok(())
 }
