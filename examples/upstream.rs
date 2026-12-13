@@ -20,12 +20,12 @@ type DynBody = BoxBody<Bytes, hyper::Error>;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args().skip(1);
+    let args = std::env::args().skip(1);
     let mut addr = "127.0.0.1:9001".to_string();
     let mut id = addr.clone();
     let mut h2 = false;
     let mut addr_set = false;
-    while let Some(a) = args.next() {
+    for a in args {
         match a.as_str() {
             "--h2" => h2 = true,
             _ => {

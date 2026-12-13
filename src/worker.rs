@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::body::{Body, Incoming};
+use hyper::body::Body;
 use hyper::header::{HeaderMap, HeaderValue};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri};
@@ -21,7 +21,7 @@ use tokio::sync::watch;
 
 use crate::core::{Core, Snapshot};
 
-use crate::pool::{ConnError, Pool};
+use crate::pool::Pool;
 
 pub type DynBody = http_body_util::combinators::UnsyncBoxBody<Bytes, hyper::Error>;
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -56,7 +56,7 @@ pub struct WorkerCtx {
 /// Downstream socket: plain TCP or TLS (ALPN-negotiated).
 enum ServerIo {
     Plain(TcpStream),
-    Tls(tokio_rustls::server::TlsStream<TcpStream>),
+    Tls(Box<tokio_rustls::server::TlsStream<TcpStream>>),
 }
 
 impl AsyncRead for ServerIo {
@@ -73,7 +73,11 @@ impl AsyncRead for ServerIo {
 }
 
 impl AsyncWrite for ServerIo {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
         match self.get_mut() {
             ServerIo::Plain(s) => Pin::new(s).poll_write(cx, buf),
             ServerIo::Tls(s) => Pin::new(s).poll_write(cx, buf),
@@ -149,7 +153,7 @@ pub async fn run_worker(
                         let alpn = s.get_ref().1.alpn_protocol();
                         if alpn != Some(b"tlsalpn") {
                             let h2 = alpn == Some(b"h2");
-                            serve_conn(ServerIo::Tls(s), ctx, h2).await;
+                            serve_conn(ServerIo::Tls(Box::new(s)), ctx, h2).await;
                         }
                     }
                     Ok(Err(e)) => tracing::debug!(target: "fairway", "tls handshake failed: {e}"),
@@ -296,10 +300,16 @@ where
     let path = req.uri().path().to_string();
 
     let req_id = if core.request_id_enabled {
-        Some(match req.headers().get("x-request-id").and_then(|v| v.to_str().ok()) {
-            Some(s) => s.to_string(),
-            None => gen_request_id(),
-        })
+        Some(
+            match req
+                .headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+            {
+                Some(s) => s.to_string(),
+                None => gen_request_id(),
+            },
+        )
     } else {
         None
     };
@@ -348,10 +358,7 @@ where
 }
 
 /// CONNECT proxying: validate token, answer 200, splice raw bytes to target.
-fn handle_connect<B>(
-    core: Arc<Core>,
-    mut req: Request<B>,
-) -> Response<DynBody>
+fn handle_connect<B>(core: Arc<Core>, mut req: Request<B>) -> Response<DynBody>
 where
     B: Body<Data = Bytes, Error = hyper::Error> + Send + Unpin + 'static,
 {
@@ -435,8 +442,14 @@ where
     let (mut parts, body) = req.into_parts();
     let downstream_version = parts.version;
 
-    let hosts = parts.headers.get_all(hyper::header::HOST).iter().map(HeaderValue::as_bytes);
-    let upstream = core.router.select(&parts.uri, hosts)
+    let hosts = parts
+        .headers
+        .get_all(hyper::header::HOST)
+        .iter()
+        .map(HeaderValue::as_bytes);
+    let upstream = core
+        .router
+        .select(&parts.uri, hosts)
         .map_err(|_| FwdError::InvalidHost)?
         .ok_or(FwdError::NoRoute)?;
 
@@ -459,7 +472,11 @@ where
         .unwrap_or(false);
     if let Some(ip) = &ip {
         let xff = if trusted {
-            match parts.headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            match parts
+                .headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+            {
                 Some(prev) => format!("{prev}, {ip}"),
                 None => ip.clone(),
             }
@@ -478,25 +495,35 @@ where
     };
     let host = upstream.hosts[host_idx].clone();
 
-    let pq = parts.uri.path_and_query().cloned()
+    let pq = parts
+        .uri
+        .path_and_query()
+        .cloned()
         .unwrap_or_else(|| hyper::http::uri::PathAndQuery::from_static("/"));
     // The low-level Hyper client expects origin-form for HTTP/1 backends.
     let mut uri = Uri::builder().path_and_query(pq);
     match upstream.protocol {
         crate::config::Protocol::Http1 => {
             parts.version = hyper::Version::HTTP_11;
-            parts.headers.insert(hyper::header::HOST,
-                HeaderValue::from_str(host.authority.as_str()).map_err(|_| FwdError::Backend)?);
+            parts.headers.insert(
+                hyper::header::HOST,
+                HeaderValue::from_str(host.authority.as_str()).map_err(|_| FwdError::Backend)?,
+            );
         }
         crate::config::Protocol::Http2 => {
             parts.version = hyper::Version::HTTP_2;
-            uri = uri.scheme(if upstream.tls_enabled { "https" } else { "http" })
+            uri = uri
+                .scheme(if upstream.tls_enabled {
+                    "https"
+                } else {
+                    "http"
+                })
                 .authority(host.authority.clone());
         }
     }
     parts.uri = uri.build().map_err(|_| FwdError::Backend)?;
-    let has_body =
-        parts.headers.contains_key("content-length") || parts.headers.contains_key("transfer-encoding");
+    let has_body = parts.headers.contains_key("content-length")
+        || parts.headers.contains_key("transfer-encoding");
     let idempotent = matches!(
         parts.method,
         Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE
@@ -510,7 +537,11 @@ where
     };
 
     let mut attempt = 0usize;
-    let attempts = 1usize + retry_head.as_ref().map(|_| upstream.retries as usize).unwrap_or(0);
+    let attempts = 1usize
+        + retry_head
+            .as_ref()
+            .map(|_| upstream.retries as usize)
+            .unwrap_or(0);
 
     actives[host_idx].fetch_add(1, Relaxed);
     shard.host_requests[upstream.idx][host_idx].fetch_add(1, Relaxed);
@@ -579,13 +610,3 @@ where
         Err(e) => Err(e),
     }
 }
-
-
-
-
-
-
-
-
-
-

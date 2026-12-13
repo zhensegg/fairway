@@ -35,7 +35,9 @@ pub async fn manage(
 
     loop {
         match issue_once(&cfg, &dir_url, resolver.clone()).await {
-            Ok(()) => tracing::info!(target: "fairway", "acme: certificate ready for {:?}", cfg.domains),
+            Ok(()) => {
+                tracing::info!(target: "fairway", "acme: certificate ready for {:?}", cfg.domains)
+            }
             Err(e) => {
                 tracing::error!(target: "fairway", "acme: issuance failed: {e}");
                 tokio::select! {
@@ -45,15 +47,12 @@ pub async fn manage(
             }
         }
         // Certificates live ~90 days; re-issue after RENEW_AFTER_DAYS.
-        let renew_at = tokio::time::Instant::now()
-            + Duration::from_secs(RENEW_AFTER_DAYS * 24 * 3600);
-        loop {
-            tokio::select! {
-                _ = shutdown.changed() => return,
-                _ = tokio::time::sleep_until(renew_at) => break,
-            }
+        let renew_at =
+            tokio::time::Instant::now() + Duration::from_secs(RENEW_AFTER_DAYS * 24 * 3600);
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = tokio::time::sleep_until(renew_at) => continue,
         }
-        break; // one renewal then re-enter outer loop
     }
 }
 
@@ -82,8 +81,8 @@ async fn issue_once(
     let contact = format!("mailto:{}", cfg.email);
     let account = if creds_path.exists() {
         let raw = std::fs::read_to_string(&creds_path).map_err(|e| e.to_string())?;
-        let creds: instant_acme::AccountCredentials = serde_json::from_str(&raw)
-            .map_err(|e| format!("account.json parse: {e}"))?;
+        let creds: instant_acme::AccountCredentials =
+            serde_json::from_str(&raw).map_err(|e| format!("account.json parse: {e}"))?;
         Account::builder()
             .map_err(|e| format!("client init: {e}"))?
             .from_credentials(creds)
@@ -137,7 +136,10 @@ async fn issue_once(
         let ck: CertifiedKey = tls_alpn_challenge_cert(&domain, ka.digest())
             .map_err(|e| format!("challenge cert: {e}"))?;
         resolver.set_challenge(&domain, ck);
-        challenge.set_ready().await.map_err(|e| format!("set_ready: {e}"))?;
+        challenge
+            .set_ready()
+            .await
+            .map_err(|e| format!("set_ready: {e}"))?;
     }
 
     let status = order
@@ -149,7 +151,10 @@ async fn issue_once(
         return Err(format!("unexpected order status: {status:?}"));
     }
 
-    let private_key_pem = order.finalize().await.map_err(|e| format!("finalize: {e}"))?;
+    let private_key_pem = order
+        .finalize()
+        .await
+        .map_err(|e| format!("finalize: {e}"))?;
     let cert_chain_pem = order
         .poll_certificate(&RetryPolicy::default())
         .await
@@ -186,6 +191,3 @@ pub fn spawn_manager(
         rt.block_on(async move { manage(cfg, resolver, shutdown).await });
     })
 }
-
-
-

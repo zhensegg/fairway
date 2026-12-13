@@ -4,7 +4,9 @@
 use std::net::UdpSocket;
 
 fn main() {
-    let addr = std::env::args().nth(1).unwrap_or_else(|| "127.0.0.1:15001".into());
+    let addr = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "127.0.0.1:15001".into());
     let sock = UdpSocket::bind(&addr).expect("bind");
     eprintln!("[udp-echo] listening on {addr}");
     let mut buf = [0u8; 2048];

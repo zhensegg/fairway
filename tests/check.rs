@@ -83,7 +83,15 @@ fn rejects_dangling_route_and_duplicate_upstream() {
 
 #[test]
 fn rejects_ambiguous_routes_and_invalid_hosts() {
-    for bad in ["", "*.test", "a.test:443", "-invalid.test", "a..test", "a.test..", "a/b"] {
+    for bad in [
+        "",
+        "*.test",
+        "a.test:443",
+        "-invalid.test",
+        "a..test",
+        "a.test..",
+        "a/b",
+    ] {
         rejects(&format!("{CONFIG}\nhost='{bad}'"), "exact ASCII domain");
     }
     let site = format!("{CONFIG}\nhost='A.Test.'");

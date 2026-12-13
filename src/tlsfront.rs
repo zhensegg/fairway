@@ -115,8 +115,7 @@ pub fn tls_alpn_challenge_cert(
 }
 
 fn challenge_like_cert(domain: &str, acme_digest: Option<&[u8]>) -> CertifiedKey {
-    let kp =
-        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("p256 key");
+    let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("p256 key");
     let mut params = rcgen::CertificateParams::new(vec![domain.to_string()]).expect("params");
     if let Some(digest) = acme_digest {
         params
@@ -159,7 +158,6 @@ impl SigningKey for RingP256Signer {
 
 impl rustls::sign::Signer for RingP256Signer {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
-        use ring::signature::KeyPair as _;
         let key = ring::signature::EcdsaKeyPair::from_pkcs8(
             &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
             &self.pkcs8,
@@ -176,4 +174,3 @@ impl rustls::sign::Signer for RingP256Signer {
         rustls::SignatureScheme::ECDSA_NISTP256_SHA256
     }
 }
-

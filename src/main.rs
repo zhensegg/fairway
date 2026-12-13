@@ -18,7 +18,7 @@ type RawFd = i32;
 fn tcp_from_fd(fd: RawFd) -> Result<std::net::TcpListener, String> {
     #[cfg(all(unix, feature = "takeover"))]
     {
-        return fairway::takeover::tcp_from_fd(fd).map_err(|e| e.to_string());
+        fairway::takeover::tcp_from_fd(fd).map_err(|e| e.to_string())
     }
     #[cfg(not(all(unix, feature = "takeover")))]
     {
@@ -30,7 +30,7 @@ fn tcp_from_fd(fd: RawFd) -> Result<std::net::TcpListener, String> {
 fn udp_from_fd(fd: RawFd) -> Result<std::net::UdpSocket, String> {
     #[cfg(all(unix, feature = "takeover"))]
     {
-        return fairway::takeover::udp_from_fd(fd).map_err(|e| e.to_string());
+        fairway::takeover::udp_from_fd(fd).map_err(|e| e.to_string())
     }
     #[cfg(not(all(unix, feature = "takeover")))]
     {
@@ -60,13 +60,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .install_default()
         .map_err(|e| format!("crypto provider: {e:?}"))?;
 
-    let Boot { store, config: cfg, workers, snapshot, pending } =
-        Store::new(&config_path)?.boot(None, true)?;
+    let Boot {
+        store,
+        config: cfg,
+        workers,
+        snapshot,
+        pending,
+    } = Store::new(&config_path)?.boot(None, true)?;
     let builder = tracing_subscriber::fmt()
         .with_target(false)
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")));
-    if cfg.global.log_format == "json" { builder.json().init(); } else { builder.init(); }
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        );
+    if cfg.global.log_format == "json" {
+        builder.json().init();
+    } else {
+        builder.init();
+    }
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
 
@@ -91,7 +102,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(all(unix, feature = "takeover")))]
     let takeover_fds: Option<Vec<RawFd>> = None;
     let http_listeners = match &takeover_fds {
-        Some(fds) => fds[..workers].iter().map(|&fd| tcp_from_fd(fd)).collect::<Result<Vec<_>, _>>()?,
+        Some(fds) => fds[..workers]
+            .iter()
+            .map(|&fd| tcp_from_fd(fd))
+            .collect::<Result<Vec<_>, _>>()?,
         None => make_listeners(&cfg.listeners.http.addr, workers)?,
     };
     #[cfg(all(unix, feature = "takeover"))]
@@ -144,7 +158,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tls_front = snapshot.core.tls.clone();
     if let (Some(ac), Some(front)) = (&cfg.acme, &tls_front) {
         handles.push(fairway::acme::spawn_manager(
-            ac.clone(), front.resolver.clone(), shutdown_rx.clone(),
+            ac.clone(),
+            front.resolver.clone(),
+            shutdown_rx.clone(),
         ));
     }
     let snap_shared = Arc::new(ArcSwap::from_pointee(snapshot));
@@ -159,7 +175,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cfg.acme.is_some(),
         takeover_path_env.is_some(),
     );
-
 
     // Health checks.
     {
@@ -264,9 +279,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Duration::from_secs(cfg.global.pool_idle_timeout_secs),
                 )),
             });
-            if let Err(e) =
-                rt.block_on(async move { fairway::http3::run(addr, ctx.snap.clone(), ctx, shutdown).await })
-            {
+            if let Err(e) = rt.block_on(async move {
+                fairway::http3::run(addr, ctx.snap.clone(), ctx, shutdown).await
+            }) {
                 eprintln!("[fairway] http3 error: {e}");
             }
         }));
@@ -322,9 +337,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .enable_all()
                 .build()
                 .expect("takeover runtime");
-            if let Err(e) =
-                rt.block_on(async move { fairway::takeover::serve_takeover(path, Arc::new(all_fds), tx, shutdown_rx).await })
-            {
+            if let Err(e) = rt.block_on(async move {
+                fairway::takeover::serve_takeover(path, Arc::new(all_fds), tx, shutdown_rx).await
+            }) {
                 eprintln!("[fairway] takeover error: {e}");
             }
         });
@@ -346,13 +361,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Bind or take over a TCP listener depending on the takeover mode.
-fn make_listeners(addr: &str, n: usize) -> Result<Vec<std::net::TcpListener>, Box<dyn std::error::Error>> {
+fn make_listeners(
+    addr: &str,
+    n: usize,
+) -> Result<Vec<std::net::TcpListener>, Box<dyn std::error::Error>> {
     #[cfg(unix)]
     {
         use socket2::{Domain, Protocol, Socket, Type};
         let sa: std::net::SocketAddr = addr.parse()?;
-        let domain = if sa.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 };
-        match (|| -> std::io::Result<Vec<std::net::TcpListener>> {
+        let domain = if sa.is_ipv4() {
+            Domain::IPV4
+        } else {
+            Domain::IPV6
+        };
+        let listeners: std::io::Result<Vec<std::net::TcpListener>> = {
             (0..n)
                 .map(|_| {
                     let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
@@ -362,22 +384,22 @@ fn make_listeners(addr: &str, n: usize) -> Result<Vec<std::net::TcpListener>, Bo
                     Ok(sock.into())
                 })
                 .collect()
-        })() {
+        };
+        match listeners {
             Ok(v) => {
                 for l in &v {
                     l.set_nonblocking(true)?;
                 }
                 return Ok(v);
             }
-            Err(e) => eprintln!("[fairway] reuseport bind failed ({e}), falling back to shared socket"),
+            Err(e) => {
+                eprintln!("[fairway] reuseport bind failed ({e}), falling back to shared socket")
+            }
         }
     }
     let first = std::net::TcpListener::bind(addr)?;
     first.set_nonblocking(true)?;
-    (0..n).map(|_| first.try_clone().map_err(Into::into)).collect()
+    (0..n)
+        .map(|_| first.try_clone().map_err(Into::into))
+        .collect()
 }
-
-
-
-
-

@@ -7,14 +7,10 @@
 
 #![cfg(unix)]
 
-use std::net::SocketAddr;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::sync::Arc;
 
 use passfd::FdPassingExt;
-use tokio::net::TcpListener;
-
-use crate::core::SharedSnap;
 
 pub const HELLO: u8 = b'H';
 pub const READY: u8 = b'R';
@@ -46,7 +42,7 @@ pub async fn serve_takeover(
         };
         let fds = fds.clone();
         let tx = shutdown_tx.clone();
-            let mut rx = shutdown_rx.clone();
+        let rx = shutdown_rx.clone();
         tokio::spawn(async move {
             let std_stream: std::os::unix::net::UnixStream = conn.into_std().unwrap();
             let _ = std_stream.set_nonblocking(false);
@@ -110,8 +106,3 @@ pub fn fd_of_tcp(l: &std::net::TcpListener) -> RawFd {
 pub fn fd_of_udp(s: &std::net::UdpSocket) -> RawFd {
     s.as_raw_fd()
 }
-
-
-
-
-

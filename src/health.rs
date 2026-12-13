@@ -31,7 +31,10 @@ pub async fn run(snap: SharedSnap, shutdown: watch::Receiver<bool>) {
             let interval = Duration::from_secs(hc.interval_secs.max(1));
             let key = format!("{}#{}", up.name, up.idx);
             let now = Instant::now();
-            if last_probe.get(&key).is_some_and(|t| now.duration_since(*t) < interval) {
+            if last_probe
+                .get(&key)
+                .is_some_and(|t| now.duration_since(*t) < interval)
+            {
                 continue;
             }
             last_probe.insert(key, now);
@@ -40,10 +43,7 @@ pub async fn run(snap: SharedSnap, shutdown: watch::Receiver<bool>) {
     }
 }
 
-async fn probe_all(
-    up: &Arc<crate::lb::Upstream>,
-    hc: &HealthCheck,
-) {
+async fn probe_all(up: &Arc<crate::lb::Upstream>, hc: &HealthCheck) {
     let mut handles = Vec::with_capacity(up.hosts.len());
     for host in &up.hosts {
         let host = host.clone();

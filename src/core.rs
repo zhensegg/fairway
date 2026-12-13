@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use tokio_rustls::rustls::ServerConfig;
 
 use crate::config::{Config, SniRoute};
 use crate::lb::Upstream;
@@ -29,13 +28,15 @@ impl TrustedProxies {
                 ),
                 None => (s.trim(), 32),
             };
-            let net = net_s
-                .parse::<Ipv4Addr>()
-                .map_err(|e| format!("{s}: {e}"))?;
+            let net = net_s.parse::<Ipv4Addr>().map_err(|e| format!("{s}: {e}"))?;
             if prefix > 32 {
                 return Err(format!("{s}: prefix > 32"));
             }
-            let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - prefix)
+            };
             rules.push((mask, u32::from(net) & mask));
         }
         Ok(Self { rules })
@@ -124,8 +125,6 @@ fn build_client_connector(ca_path: Option<&str>) -> Result<tokio_rustls::TlsConn
 }
 
 pub fn build_upstreams(cfg: &Config) -> Result<Vec<Arc<Upstream>>, String> {
-    let base_tls = build_client_connector(None)?;
-
     cfg.upstreams
         .iter()
         .enumerate()
@@ -133,7 +132,9 @@ pub fn build_upstreams(cfg: &Config) -> Result<Vec<Arc<Upstream>>, String> {
             let hosts = u
                 .hosts
                 .iter()
-                .map(|a| crate::lb::Host::new(a, cfg.global.passive_cooldown_secs * 1000, u.breaker_5xx))
+                .map(|a| {
+                    crate::lb::Host::new(a, cfg.global.passive_cooldown_secs * 1000, u.breaker_5xx)
+                })
                 .collect::<Result<Vec<_>, String>>()?
                 .into_iter()
                 .map(Arc::new)
@@ -159,21 +160,11 @@ pub fn build_upstreams(cfg: &Config) -> Result<Vec<Arc<Upstream>>, String> {
         .collect()
 }
 
-fn server_tls_config(
-    resolver: Arc<DynCertResolverAlias>,
-    alpn: &[&[u8]],
-) -> Result<Arc<ServerConfig>, String> {
-    let mut sc = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(resolver);
-    sc.alpn_protocols = alpn.iter().map(|a| a.to_vec()).collect();
-    Ok(Arc::new(sc))
-}
-
-type DynCertResolverAlias = crate::tlsfront::DynCertResolver;
-
 /// Build the TLS frontend for a config: explicit ACME front wins, then static PEM.
-fn resolve_frontend(cfg: &Config, tls_front: Option<Arc<TlsFrontend>>) -> Result<Option<Arc<TlsFrontend>>, String> {
+fn resolve_frontend(
+    cfg: &Config,
+    tls_front: Option<Arc<TlsFrontend>>,
+) -> Result<Option<Arc<TlsFrontend>>, String> {
     match tls_front {
         Some(f) => Ok(Some(f)),
         None => match &cfg.listeners.http.tls {

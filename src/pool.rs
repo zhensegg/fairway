@@ -5,12 +5,13 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes; use http_body_util::BodyExt; use hyper::body::Body;
+use bytes::Bytes;
+use http_body_util::BodyExt;
 use hyper::client::conn::http1;
 use hyper::client::conn::http2;
 use hyper::{Request, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
@@ -24,7 +25,7 @@ type H2Tx = http2::SendRequest<AnyBody>;
 /// Client-side socket: plain TCP or TLS (tokio-rustls).
 pub enum UpStream {
     Plain(TcpStream),
-    Tls(tokio_rustls::client::TlsStream<TcpStream>),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
 
 impl AsyncRead for UpStream {
@@ -41,7 +42,11 @@ impl AsyncRead for UpStream {
 }
 
 impl AsyncWrite for UpStream {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
         match self.get_mut() {
             UpStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
             UpStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
@@ -74,7 +79,7 @@ async fn connect_upstream(
             let name = rustls::pki_types::ServerName::try_from(server_name.to_string())
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
             let s = connector.connect(name, tcp).await?;
-            Ok(UpStream::Tls(s))
+            Ok(UpStream::Tls(Box::new(s)))
         }
     }
 }
@@ -194,7 +199,10 @@ impl Pool {
         if hp.h1.len() >= self.max_idle {
             return; // over limit: dropping tx closes the conn
         }
-        hp.h1.push_back(Idle { tx, pushed_at: Instant::now() });
+        hp.h1.push_back(Idle {
+            tx,
+            pushed_at: Instant::now(),
+        });
     }
 
     /// Reuse gate: a pooled tx becomes usable again once its previous response
@@ -269,4 +277,3 @@ impl Pool {
         Err(ConnError::Exhausted)
     }
 }
-

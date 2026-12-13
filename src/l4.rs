@@ -9,7 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::watch;
 
-use crate::config::{SniRoute, UdpListener};
+use crate::config::SniRoute;
 use crate::core::SharedSnap;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -129,7 +129,11 @@ pub async fn run_sni(
     Ok(())
 }
 
-async fn handle_sni(snap: SharedSnap, bind_addr: String, mut down: TcpStream) -> std::io::Result<()> {
+async fn handle_sni(
+    snap: SharedSnap,
+    bind_addr: String,
+    mut down: TcpStream,
+) -> std::io::Result<()> {
     // Peek the full first TLS record.
     let mut peeked = vec![0u8; 4096];
     let mut filled = 0usize;
@@ -181,7 +185,6 @@ async fn handle_sni(snap: SharedSnap, bind_addr: String, mut down: TcpStream) ->
 struct Session {
     sock: Arc<UdpSocket>,
     last_used: Instant,
-    reader_spawned: bool,
 }
 
 pub struct UdpSessionTable {
@@ -211,15 +214,15 @@ impl UdpSessionTable {
         upstream.connect(target)?;
         upstream.set_nonblocking(true)?;
         let sock = Arc::new(UdpSocket::from_std(upstream)?);
-        map.insert(peer, Session { sock: sock.clone(), last_used: Instant::now(), reader_spawned: false });
+        map.insert(
+            peer,
+            Session {
+                sock: sock.clone(),
+                last_used: Instant::now(),
+            },
+        );
         *spawn_reader = true;
         Ok(sock)
-    }
-
-    fn mark_reader_spawned(&self, peer: &SocketAddr) {
-        if let Some(s) = self.map.lock().unwrap().get_mut(peer) {
-            s.reader_spawned = true;
-        }
     }
 
     fn sweep(&self) {
@@ -256,7 +259,14 @@ pub async fn run_udp(
         map: Mutex::new(HashMap::new()),
         idle_timeout: Duration::from_secs(idle_timeout_secs.max(5)),
     });
-    eprintln!("[fairway] udp relay listening on udp://{} -> {}", main_sock.local_addr().map(|a| a.to_string()).unwrap_or_default(), target_str);
+    eprintln!(
+        "[fairway] udp relay listening on udp://{} -> {}",
+        main_sock
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_default(),
+        target_str
+    );
 
     // Downstream direction: one task per session socket.
     {
@@ -294,19 +304,14 @@ pub async fn run_udp(
         if spawn_reader {
             let table = table.clone();
             tokio::spawn(async move {
-                    let mut rbuf = vec![0u8; 65_507];
-                    loop {
-                        match sess.recv(&mut rbuf).await {
-                            Ok(n) => {
-                                if table.main.send_to(&rbuf[..n], peer).await.is_err() {
-                                    break;
-                                }
-                                table.touch(&peer);
-                            }
-                            Err(_) => break,
-                        }
+                let mut rbuf = vec![0u8; 65_507];
+                while let Ok(n) = sess.recv(&mut rbuf).await {
+                    if table.main.send_to(&rbuf[..n], peer).await.is_err() {
+                        break;
                     }
-                });
+                    table.touch(&peer);
+                }
+            });
         }
     }
     Ok(())
@@ -316,11 +321,3 @@ const _: fn() = || {
     fn assert_send<T: Send>() {}
     assert_send::<UdpSessionTable>();
 };
-
-
-
-
-
-
-
-

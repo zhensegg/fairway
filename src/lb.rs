@@ -27,11 +27,7 @@ pub struct Host {
 }
 
 impl Host {
-    pub fn new(
-        addr: &str,
-        cooldown_ms: u64,
-        breaker_threshold: u32,
-    ) -> Result<Self, String> {
+    pub fn new(addr: &str, cooldown_ms: u64, breaker_threshold: u32) -> Result<Self, String> {
         let sock: SocketAddr = match addr.parse::<SocketAddr>() {
             Ok(s) => s,
             Err(_) => {

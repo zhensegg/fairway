@@ -32,8 +32,13 @@ fn run() -> Result<(), String> {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|v| *v > 0);
-    let Boot { store, config: cfg, workers, snapshot, pending } =
-        Store::new(&config_path)?.boot(worker_override, false)?;
+    let Boot {
+        store,
+        config: cfg,
+        workers,
+        snapshot,
+        pending,
+    } = Store::new(&config_path)?.boot(worker_override, false)?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
@@ -48,8 +53,13 @@ fn run() -> Result<(), String> {
             .addr
             .parse()
             .map_err(|e: std::net::AddrParseError| e.to_string())?;
-        let domain = if sa.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 };
-        let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP)).map_err(|e| e.to_string())?;
+        let domain = if sa.is_ipv4() {
+            Domain::IPV4
+        } else {
+            Domain::IPV6
+        };
+        let sock =
+            Socket::new(domain, Type::STREAM, Some(Protocol::TCP)).map_err(|e| e.to_string())?;
         sock.set_reuse_port(true).map_err(|e| e.to_string())?;
         sock.bind(&sa.into()).map_err(|e| e.to_string())?;
         sock.listen(4096).map_err(|e| e.to_string())?;
@@ -69,7 +79,9 @@ fn run() -> Result<(), String> {
     let tls_front = snapshot.core.tls.clone();
     if let (Some(ac), Some(front)) = (&cfg.acme, &tls_front) {
         handles.push(fairway::acme::spawn_manager(
-            ac.clone(), front.resolver.clone(), shutdown_rx.clone(),
+            ac.clone(),
+            front.resolver.clone(),
+            shutdown_rx.clone(),
         ));
     }
     let snap_shared = Arc::new(ArcSwap::from_pointee(snapshot));
@@ -85,7 +97,7 @@ fn run() -> Result<(), String> {
     // Ctrl+C -> stop flag for workers + watch for background services.
     {
         let flag = stop_flag.clone();
-        let mut tx = shutdown_tx.clone();
+        let tx = shutdown_tx.clone();
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -121,9 +133,9 @@ fn run() -> Result<(), String> {
                 .enable_all()
                 .build()
                 .expect("admin runtime");
-            if let Err(e) =
-                rt.block_on(async move { fairway::admin::run_admin(admin_ctx, admin_std_listener, shutdown).await })
-            {
+            if let Err(e) = rt.block_on(async move {
+                fairway::admin::run_admin(admin_ctx, admin_std_listener, shutdown).await
+            }) {
                 eprintln!("[fairway-uring] admin error: {e}");
             }
         });
@@ -210,7 +222,3 @@ fn run() -> Result<(), String> {
 
     Ok(())
 }
-
-
-
-

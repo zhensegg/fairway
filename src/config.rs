@@ -262,9 +262,11 @@ pub struct Tunnel {
 }
 
 fn valid_endpoint(value: &str) -> bool {
-    value.parse::<hyper::http::uri::Authority>().is_ok_and(|addr| {
-        !addr.host().is_empty() && addr.port_u16().is_some() && !value.contains('@')
-    })
+    value
+        .parse::<hyper::http::uri::Authority>()
+        .is_ok_and(|addr| {
+            !addr.host().is_empty() && addr.port_u16().is_some() && !value.contains('@')
+        })
 }
 
 impl Config {
@@ -281,7 +283,8 @@ impl Config {
                 let line = s.as_bytes()[..span.start]
                     .iter()
                     .filter(|&&b| b == b'\n')
-                    .count() + 1;
+                    .count()
+                    + 1;
                 format!("invalid TOML or configuration value at line {line}")
             }
             None => "invalid TOML or configuration value".to_owned(),
@@ -291,14 +294,23 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
-        if self.listeners.http.addr.parse::<std::net::SocketAddr>().is_err() {
+        if self
+            .listeners
+            .http
+            .addr
+            .parse::<std::net::SocketAddr>()
+            .is_err()
+        {
             return Err("listeners.http.addr must be an IP address with a port".into());
         }
         if !valid_endpoint(&self.admin.addr) {
             return Err("admin.addr must be a host with a port".into());
         }
         if self.listeners.http.http3 && self.listeners.http.tls.is_none() && self.acme.is_none() {
-            return Err("http3 = true requires listeners.http.tls or [acme] (QUIC always uses TLS 1.3)".into());
+            return Err(
+                "http3 = true requires listeners.http.tls or [acme] (QUIC always uses TLS 1.3)"
+                    .into(),
+            );
         }
         if let Some(acme) = &self.acme {
             if acme.domains.is_empty() {
@@ -342,12 +354,14 @@ impl Config {
             }
             if let Some(h) = &u.health_check {
                 if h.path.is_empty() || !h.path.starts_with('/') {
-                    return Err(format!("upstream {:?}: health_check.path must start with '/'", u.name).into());
+                    return Err(format!(
+                        "upstream {:?}: health_check.path must start with '/'",
+                        u.name
+                    )
+                    .into());
                 }
             }
         }
         Ok(())
     }
 }
-
-

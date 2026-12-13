@@ -14,9 +14,9 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-use crate::core::{Core, SharedSnap, Snapshot};
 use crate::config::Config;
 use crate::config_store::Store;
+use crate::core::{Core, SharedSnap, Snapshot};
 use crate::stats::{Registry, LAT_BUCKETS};
 use crate::worker::{BoxError, DynBody, ACTIVE_CONNS};
 
@@ -60,7 +60,11 @@ impl AdminCtx {
             return Err("listener, ACME, worker or pool changes require a restart".into());
         }
         let current = self.snap.load_full();
-        let tls = if cfg.acme.is_some() { current.core.tls.clone() } else { None };
+        let tls = if cfg.acme.is_some() {
+            current.core.tls.clone()
+        } else {
+            None
+        };
         let fresh = crate::core::build_snapshot(&cfg, current.registry.shards.len(), 0, tls)?;
         self.store.save(&bytes)?;
         self.snap.store(Arc::new(fresh));
@@ -127,7 +131,11 @@ fn ok(body: Vec<u8>, ctype: &str) -> Response<DynBody> {
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", ctype)
-        .body(Full::new(Bytes::from(body)).map_err(|never: Infallible| match never {}).boxed_unsync())
+        .body(
+            Full::new(Bytes::from(body))
+                .map_err(|never: Infallible| match never {})
+                .boxed_unsync(),
+        )
         .unwrap()
 }
 
@@ -147,7 +155,8 @@ async fn admin_handle(ctx: AdminCtx, req: Request<Incoming>) -> Response<DynBody
 
     match (req.method(), path.as_str()) {
         (&Method::GET, "/stats") => {
-            let s = serde_json::to_vec_pretty(&stats_json(core, &snap.registry)).unwrap_or_default();
+            let s =
+                serde_json::to_vec_pretty(&stats_json(core, &snap.registry)).unwrap_or_default();
             ok(s, "application/json")
         }
         (&Method::GET, "/upstreams") => {
@@ -155,7 +164,10 @@ async fn admin_handle(ctx: AdminCtx, req: Request<Incoming>) -> Response<DynBody
             let s = serde_json::to_vec_pretty(&v["upstreams"]).unwrap_or_default();
             ok(s, "application/json")
         }
-        (&Method::GET, "/metrics") => ok(render_prometheus(core, &snap.registry).into_bytes(), "text/plain; version=0.0.4"),
+        (&Method::GET, "/metrics") => ok(
+            render_prometheus(core, &snap.registry).into_bytes(),
+            "text/plain; version=0.0.4",
+        ),
         (&Method::POST, "/reload") => match ctx.reload().await {
             Ok(()) => ok(b"reloaded\n".to_vec(), "text/plain"),
             Err(e) => Response::builder()
@@ -262,12 +274,25 @@ fn render_prometheus(core: &Core, registry: &Registry) -> String {
     for (b, c) in hist.iter().enumerate() {
         cum += c;
         let upper_s = (1u128 << b.min(62)) as f64 / 1_000_000.0;
-        writeln!(s, "fairway_request_duration_seconds_bucket{{le=\"{upper_s:.6}\"}} {cum}").unwrap();
+        writeln!(
+            s,
+            "fairway_request_duration_seconds_bucket{{le=\"{upper_s:.6}\"}} {cum}"
+        )
+        .unwrap();
         let mid = ((1u64 << b) / 2).max(1);
         sum_us += (*c as u128) * mid as u128;
     }
-    writeln!(s, "fairway_request_duration_seconds_bucket{{le=\"+Inf\"}} {count}").unwrap();
-    writeln!(s, "fairway_request_duration_seconds_sum {}", sum_us as f64 / 1_000_000.0).unwrap();
+    writeln!(
+        s,
+        "fairway_request_duration_seconds_bucket{{le=\"+Inf\"}} {count}"
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "fairway_request_duration_seconds_sum {}",
+        sum_us as f64 / 1_000_000.0
+    )
+    .unwrap();
     writeln!(s, "fairway_request_duration_seconds_count {count}").unwrap();
 
     for u in &core.upstreams {
@@ -288,18 +313,15 @@ fn render_prometheus(core: &Core, registry: &Registry) -> String {
             writeln!(s, "# TYPE fairway_host_requests_total counter").unwrap();
             writeln!(s, "fairway_host_requests_total{tag} {requests}").unwrap();
             writeln!(s, "# TYPE fairway_host_errors_total counter").unwrap();
-            writeln!(s, "fairway_host_errors_total{tag} {}", h.errors.load(Relaxed)).unwrap();
+            writeln!(
+                s,
+                "fairway_host_errors_total{tag} {}",
+                h.errors.load(Relaxed)
+            )
+            .unwrap();
         }
     }
 
     let _ = LAT_BUCKETS;
     s
 }
-
-
-
-
-
-
-
-

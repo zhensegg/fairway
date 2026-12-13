@@ -135,7 +135,7 @@ impl Shared {
 /// Downstream socket: plain TCP or TLS (http/1.1 only on uring).
 pub enum SrvIo {
     Plain(TcpStream),
-    Tls(monoio_rustls::ServerTlsStream<TcpStream>),
+    Tls(Box<monoio_rustls::ServerTlsStream<TcpStream>>),
     /// Placeholder left behind when ownership is moved out (upgrade pump).
     Dead,
 }
@@ -143,18 +143,9 @@ pub enum SrvIo {
 /// Upstream socket: plain TCP or TLS.
 pub enum CliIo {
     Plain(TcpStream),
-    Tls(monoio_rustls::ClientTlsStream<TcpStream>),
+    Tls(Box<monoio_rustls::ClientTlsStream<TcpStream>>),
     Dead,
 }
-
-macro_rules! impl_dead_io {
-    ($($variant:ident),*) => {
-        $(impl $variant {
-            fn is_dead(&self) -> bool { matches!(self, Self::Dead) }
-        })*
-    };
-}
-impl_dead_io!(SrvIo, CliIo);
 
 impl AsyncReadRent for SrvIo {
     async fn read<T: IoBufMut>(&mut self, buf: T) -> monoio::BufResult<usize, T> {
@@ -263,22 +254,37 @@ struct Conn<Io> {
 
 impl Conn<SrvIo> {
     fn new(s: TcpStream) -> Self {
-        Self { s: SrvIo::Plain(s), buf: Vec::with_capacity(BUF_CHUNK) }
+        Self {
+            s: SrvIo::Plain(s),
+            buf: Vec::with_capacity(BUF_CHUNK),
+        }
     }
     fn from_tls(s: monoio_rustls::ServerTlsStream<TcpStream>) -> Self {
-        Self { s: SrvIo::Tls(s), buf: Vec::with_capacity(BUF_CHUNK) }
+        Self {
+            s: SrvIo::Tls(Box::new(s)),
+            buf: Vec::with_capacity(BUF_CHUNK),
+        }
     }
 }
 
 impl Conn<CliIo> {
     fn new(s: TcpStream) -> Self {
-        Self { s: CliIo::Plain(s), buf: Vec::with_capacity(BUF_CHUNK) }
+        Self {
+            s: CliIo::Plain(s),
+            buf: Vec::with_capacity(BUF_CHUNK),
+        }
     }
     fn from_tls(s: monoio_rustls::ClientTlsStream<TcpStream>) -> Self {
-        Self { s: CliIo::Tls(s), buf: Vec::with_capacity(BUF_CHUNK) }
+        Self {
+            s: CliIo::Tls(Box::new(s)),
+            buf: Vec::with_capacity(BUF_CHUNK),
+        }
     }
     fn from_pool(s: CliIo) -> Self {
-        Self { s, buf: Vec::with_capacity(BUF_CHUNK) }
+        Self {
+            s,
+            buf: Vec::with_capacity(BUF_CHUNK),
+        }
     }
 }
 
@@ -307,10 +313,12 @@ async fn connect_up(
     match tls {
         None => Ok(Conn::<CliIo>::new(tcp)),
         Some(c) => {
-            let name =
-                rustls::pki_types::ServerName::try_from(server_name.to_string())
-                    .map_err(|e| io_err(&e.to_string()))?;
-            let s = c.connect(name, tcp).await.map_err(|e| io_err(&e.to_string()))?;
+            let name = rustls::pki_types::ServerName::try_from(server_name.to_string())
+                .map_err(|e| io_err(&e.to_string()))?;
+            let s = c
+                .connect(name, tcp)
+                .await
+                .map_err(|e| io_err(&e.to_string()))?;
             Ok(Conn::<CliIo>::from_tls(s))
         }
     }
@@ -370,7 +378,11 @@ fn parse_req(req: &httparse::Request<'_, '_>) -> ReqHead {
                 out.client_keep = true;
             }
         } else if name.eq_ignore_ascii_case(b"expect") {
-            if val.to_ascii_lowercase().windows(13).any(|w| w == b"100-continue") {
+            if val
+                .to_ascii_lowercase()
+                .windows(13)
+                .any(|w| w == b"100-continue")
+            {
                 out.expects_continue = true;
             }
         } else if name.eq_ignore_ascii_case(b"upgrade") && !val.is_empty() {
@@ -381,7 +393,10 @@ fn parse_req(req: &httparse::Request<'_, '_>) -> ReqHead {
     out
 }
 
-async fn read_request<I: AsyncReadRent>(c: &mut Conn<I>, head_timeout: std::time::Duration) -> std::io::Result<Option<ReqHead>> {
+async fn read_request<I: AsyncReadRent>(
+    c: &mut Conn<I>,
+    head_timeout: std::time::Duration,
+) -> std::io::Result<Option<ReqHead>> {
     let read_one = async {
         loop {
             let mut hdrs = [httparse::EMPTY_HEADER; 128];
@@ -433,7 +448,7 @@ const STRIP_RESP: &[&[u8]] = &[
 
 fn build_upstream_head(req: &ReqHead, host_authority: &str, xff: &str) -> Vec<u8> {
     // Upgrades keep Connection/Upgrade headers verbatim.
-    let preserve_hop = req.upgrade;
+
     let mut o = Vec::with_capacity(192 + req.hdrs.len() * 24);
     o.extend_from_slice(&req.method);
     o.push(b' ');
@@ -461,7 +476,11 @@ fn build_upstream_head(req: &ReqHead, host_authority: &str, xff: &str) -> Vec<u8
     o
 }
 
-async fn write_error<I: AsyncWriteRent>(down: &mut Conn<I>, code: u16, msg: &'static str) -> std::io::Result<()> {
+async fn write_error<I: AsyncWriteRent>(
+    down: &mut Conn<I>,
+    code: u16,
+    msg: &'static str,
+) -> std::io::Result<()> {
     let body = format!("{msg}\n");
     let head = format!(
         "HTTP/1.1 {code} proxy-error\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -473,7 +492,11 @@ async fn write_error<I: AsyncWriteRent>(down: &mut Conn<I>, code: u16, msg: &'st
 
 // ---------- body relaying ----------
 
-async fn relay_exact<A: AsyncReadRent, B: AsyncWriteRent>(src: &mut Conn<A>, dst: &mut Conn<B>, mut n: u64) -> std::io::Result<()> {
+async fn relay_exact<A: AsyncReadRent, B: AsyncWriteRent>(
+    src: &mut Conn<A>,
+    dst: &mut Conn<B>,
+    mut n: u64,
+) -> std::io::Result<()> {
     while n > 0 {
         if src.buf.is_empty() {
             let r = fill(src).await?;
@@ -489,7 +512,10 @@ async fn relay_exact<A: AsyncReadRent, B: AsyncWriteRent>(src: &mut Conn<A>, dst
     Ok(())
 }
 
-async fn relay_chunked<A: AsyncReadRent, B: AsyncWriteRent>(src: &mut Conn<A>, dst: &mut Conn<B>) -> std::io::Result<()> {
+async fn relay_chunked<A: AsyncReadRent, B: AsyncWriteRent>(
+    src: &mut Conn<A>,
+    dst: &mut Conn<B>,
+) -> std::io::Result<()> {
     loop {
         // size line
         let line_end = loop {
@@ -591,7 +617,11 @@ async fn forward_inner(
     remote_ip: &str,
     down: &mut Conn<SrvIo>,
 ) -> std::io::Result<bool> {
-    let hosts = req.hdrs.iter().filter(|(k, _)| k == b"host").map(|(_, v)| v.as_slice());
+    let hosts = req
+        .hdrs
+        .iter()
+        .filter(|(k, _)| k == b"host")
+        .map(|(_, v)| v.as_slice());
     let route = hyper::Uri::try_from(req.path.as_slice())
         .map_err(|_| fairway::router::InvalidHost)
         .and_then(|uri| snap.core.router.select(&uri, hosts));
@@ -641,8 +671,15 @@ async fn exchange(
     down: &mut Conn<SrvIo>,
 ) -> std::io::Result<bool> {
     let has_body = req.content_length.is_some() || req.chunked;
-    let idempotent = matches!(&req.method[..], b"GET" | b"HEAD" | b"PUT" | b"DELETE" | b"OPTIONS" | b"TRACE");
-    let attempts = if !has_body && idempotent { 1 + up.retries as usize } else { 1 };
+    let idempotent = matches!(
+        &req.method[..],
+        b"GET" | b"HEAD" | b"PUT" | b"DELETE" | b"OPTIONS" | b"TRACE"
+    );
+    let attempts = if !has_body && idempotent {
+        1 + up.retries as usize
+    } else {
+        1
+    };
 
     let xff_in = req
         .hdrs
@@ -654,7 +691,6 @@ async fn exchange(
         None => remote_ip.to_string(),
     };
     let head = build_upstream_head(req, host.authority.as_str(), &xff);
-    let req_upgrade = is_upgrade(req);
 
     let tls = sh.client_tls(up.idx);
     let mut uc = match sh.take_idle(host.addr) {
@@ -714,14 +750,14 @@ async fn run_exchange(
             switching: bool,
         },
     }
-    let (head_len, mut out, body, resp_close, switching) = loop {
+    let (mut out, body, resp_close, switching) = loop {
         let action = {
             let mut hdrs = [httparse::EMPTY_HEADER; 128];
             let mut resp = httparse::Response::new(&mut hdrs);
             match resp.parse(&uc.buf).map_err(|e| io_err(&e.to_string()))? {
                 httparse::Status::Partial => Parsed::Partial,
                 httparse::Status::Complete(head_len) => {
-                    let code = resp.code.unwrap_or(502) as u16;
+                    let code = resp.code.unwrap_or(502);
                     host.note_status(code);
                     let reason = resp.reason.unwrap_or("").as_bytes().to_vec();
 
@@ -738,7 +774,13 @@ async fn run_exchange(
                             out.extend_from_slice(h.value);
                             out.extend_from_slice(b"\r\n");
                         }
-                        Parsed::Done { head_len, out, body: Body::None, resp_close: true, switching: true }
+                        Parsed::Done {
+                            head_len,
+                            out,
+                            body: Body::None,
+                            resp_close: true,
+                            switching: true,
+                        }
                     } else {
                         let mut content_length: Option<u64> = None;
                         let mut chunked = false;
@@ -781,7 +823,13 @@ async fn run_exchange(
                         } else {
                             Body::TillEof
                         };
-                        Parsed::Done { head_len, out, body, resp_close, switching: false }
+                        Parsed::Done {
+                            head_len,
+                            out,
+                            body,
+                            resp_close,
+                            switching: false,
+                        }
                     }
                 }
             }
@@ -796,9 +844,15 @@ async fn run_exchange(
                     return Err(io_err("eof before response head"));
                 }
             }
-            Parsed::Done { head_len, out, body, resp_close, switching } => {
+            Parsed::Done {
+                head_len,
+                out,
+                body,
+                resp_close,
+                switching,
+            } => {
                 uc.buf.drain(..head_len);
-                break (head_len, out, body, resp_close, switching)
+                break (out, body, resp_close, switching);
             }
         }
     };
@@ -814,13 +868,11 @@ async fn run_exchange(
 
     let force_close = matches!(body, Body::TillEof) || resp_close;
     let keep_down = req.client_keep && !force_close;
-    out.extend_from_slice(
-        if keep_down {
-            b"connection: keep-alive\r\n" as &[u8]
-        } else {
-            b"connection: close\r\n"
-        },
-    );
+    out.extend_from_slice(if keep_down {
+        b"connection: keep-alive\r\n" as &[u8]
+    } else {
+        b"connection: close\r\n"
+    });
     out.extend_from_slice(b"\r\n");
     send(&mut down.s, out).await?;
 
@@ -843,14 +895,6 @@ async fn run_exchange(
     let reuse_up = !force_close && uc.buf.is_empty();
     let _ = sh;
     Ok((keep_down, reuse_up))
-}
-
-fn is_upgrade(req: &ReqHead) -> bool {
-    req.hdrs.iter().any(|(n, v)| n == b"upgrade" && !v.is_empty())
-        && req.hdrs.iter().any(|(n, v)| {
-            n == b"connection"
-                && v.to_ascii_lowercase().windows(7).any(|w| w == b"upgrade")
-        })
 }
 
 /// Bidirectional raw copy (websocket/upgrade tunnel). Runs both directions as
@@ -896,7 +940,7 @@ async fn pump_duplex(down: SrvIo, up: CliIo) {
         }
     });
     c2u.await;
-    let _ = u2c; // finishes once the other side closes
+    drop(u2c); // finishes once the other side closes
 }
 
 // ---------- accept / serve ----------
@@ -920,10 +964,10 @@ pub async fn accept_loop(listener: monoio::net::TcpListener, shared: Rc<Shared>)
         let sh = shared.clone();
         monoio::spawn(async move {
             let conn = {
-                let view = sh.tls_view();
-                match &view.server {
+                let server = sh.tls_view().server.clone();
+                match server {
                     Some(sc) => {
-                        let acceptor = MonoAcceptor::from(sc.clone());
+                        let acceptor = MonoAcceptor::from(sc);
                         match acceptor.accept(s).await {
                             Ok(t) => Conn::<SrvIo>::from_tls(t),
                             Err(e) => {
@@ -940,7 +984,11 @@ pub async fn accept_loop(listener: monoio::net::TcpListener, shared: Rc<Shared>)
     }
 }
 
-async fn serve_client(sh: Rc<Shared>, mut down: Conn<SrvIo>, peer: SocketAddr) -> std::io::Result<()> {
+async fn serve_client(
+    sh: Rc<Shared>,
+    mut down: Conn<SrvIo>,
+    peer: SocketAddr,
+) -> std::io::Result<()> {
     let ip = peer.ip().to_string();
     let (head_to, max_body) = {
         let snap = sh.snap.load();
@@ -966,16 +1014,3 @@ async fn serve_client(sh: Rc<Shared>, mut down: Conn<SrvIo>, peer: SocketAddr) -
         }
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-

@@ -25,7 +25,10 @@ pub struct Boot {
 impl Store {
     pub fn new(path: &str) -> Result<Self, String> {
         let primary = PathBuf::from(path);
-        let mut name = primary.file_name().ok_or("expected a configuration file")?.to_owned();
+        let mut name = primary
+            .file_name()
+            .ok_or("expected a configuration file")?
+            .to_owned();
         name.push(".last-good");
         let backup = match std::env::var_os("FAIRWAY_STATE_DIR") {
             Some(dir) => PathBuf::from(dir).join(name),
@@ -52,7 +55,11 @@ impl Store {
                     std::thread::available_parallelism().map_or(4, usize::from)
                 }
             });
-            let tls = cfg.acme.as_ref().map(|_| crate::tlsfront::dynamic_frontend()).transpose()?;
+            let tls = cfg
+                .acme
+                .as_ref()
+                .map(|_| crate::tlsfront::dynamic_frontend())
+                .transpose()?;
             let extra = usize::from(supports_h3 && cfg.listeners.http.http3);
             let snapshot = build_snapshot(&cfg, workers, extra, tls)?;
             Ok::<_, String>((cfg, bytes, workers, snapshot))
@@ -61,13 +68,23 @@ impl Store {
         let (config, pending, workers, snapshot) = match prepare(&self.primary) {
             Ok((cfg, bytes, workers, snapshot)) => (cfg, Some(bytes), workers, snapshot),
             Err(primary) => {
-                let (cfg, _, workers, snapshot) = prepare(&self.backup)
-                    .map_err(|backup| format!("startup failed: {primary}; recovery failed: {backup}"))?;
-                eprintln!("[fairway] {primary}; using last-good configuration from {}", self.backup.display());
+                let (cfg, _, workers, snapshot) = prepare(&self.backup).map_err(|backup| {
+                    format!("startup failed: {primary}; recovery failed: {backup}")
+                })?;
+                eprintln!(
+                    "[fairway] {primary}; using last-good configuration from {}",
+                    self.backup.display()
+                );
                 (cfg, None, workers, snapshot)
             }
         };
-        Ok(Boot { store: self, config, workers, snapshot, pending })
+        Ok(Boot {
+            store: self,
+            config,
+            workers,
+            snapshot,
+            pending,
+        })
     }
 
     pub fn save(&self, bytes: &str) -> Result<(), String> {
@@ -78,7 +95,11 @@ impl Store {
     fn replace(&self, bytes: &[u8]) -> io::Result<()> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut name = self.backup.as_os_str().to_owned();
-        name.push(format!(".tmp.{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        name.push(format!(
+            ".tmp.{}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         let tmp = PathBuf::from(name);
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -101,7 +122,11 @@ impl Store {
         // Rename already committed. Keep memory in sync even if directory fsync fails.
         #[cfg(unix)]
         if let Some(dir) = self.backup.parent() {
-            let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+            let dir = if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            };
             if let Err(e) = fs::File::open(dir).and_then(|d| d.sync_all()) {
                 eprintln!("[fairway] backup directory sync failed: {e}");
             }
