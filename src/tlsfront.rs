@@ -86,7 +86,9 @@ pub struct TlsFrontend {
 
 fn frontend(resolver: DynCertResolver) -> Arc<TlsFrontend> {
     let resolver = Arc::new(resolver);
-    let mut sc = rustls::ServerConfig::builder()
+    let mut sc = rustls::ServerConfig::builder_with_provider(Arc::new(crate::tlsfront::provider()))
+        .with_safe_default_protocol_versions()
+        .expect("ring supports default TLS versions")
         .with_no_client_auth()
         .with_cert_resolver(resolver.clone());
     sc.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
@@ -118,14 +120,13 @@ pub fn load_certified_key(cert_path: &str, key_path: &str) -> Result<CertifiedKe
     parse_key(&pem, &key_pem)
 }
 
-pub(crate) fn parse_key(mut chain: &[u8], mut key: &[u8]) -> Result<CertifiedKey, String> {
-    let certs = rustls_pemfile::certs(&mut chain)
+pub(crate) fn parse_key(chain: &[u8], key: &[u8]) -> Result<CertifiedKey, String> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    let certs = CertificateDer::pem_slice_iter(chain)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("cert parse: {e}"))?;
-    let key = rustls_pemfile::private_key(&mut key)
-        .map_err(|e| format!("key parse: {e}"))?
-        .ok_or("missing private key")?;
-    let ck = CertifiedKey::from_der(certs, key, &rustls::crypto::ring::default_provider())
+    let key = PrivateKeyDer::from_pem_slice(key).map_err(|_| "invalid or missing private key")?;
+    let ck = CertifiedKey::from_der(certs, key, &crate::tlsfront::provider())
         .map_err(|e| format!("certificate/key: {e}"))?;
     ck.keys_match()
         .map_err(|e| format!("certificate/key mismatch: {e}"))?;
@@ -153,4 +154,11 @@ pub fn tls_alpn_challenge_cert(
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(kp.serialize_der()).into();
     let signer = rustls::crypto::ring::sign::any_supported_type(&key).map_err(|e| e.to_string())?;
     Ok(CertifiedKey::new(vec![cert.der().clone()], signer))
+}
+
+// Keep the ring provider shared by Quinn, ACME and both engines. It offers
+// classical key exchange only. A PQ migration requires changing all TLS clients.
+#[allow(deprecated)]
+pub fn provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }

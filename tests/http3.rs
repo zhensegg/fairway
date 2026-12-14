@@ -28,6 +28,14 @@ async fn backend(label: &'static str) -> std::net::SocketAddr {
         while let Ok((mut stream, _)) = listener.accept().await {
             let mut input = [0; 1024];
             let n = stream.read(&mut input).await.unwrap();
+            if n == 0 {
+                continue;
+            }
+            if input[..n].starts_with(b"POST / ") {
+                // Wait for Fairway to cancel the over-budget upload.
+                let _ = stream.read_to_end(&mut Vec::new()).await;
+                continue;
+            }
             assert!(input[..n].starts_with(b"GET / "));
             let response =
                 format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\n{label}");
@@ -45,9 +53,7 @@ async fn hosts_survive_reload_on_one_quic_connection() {
 }
 
 async fn run() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .unwrap();
+    fairway::tlsfront::provider().install_default().unwrap();
     let dir = std::env::temp_dir().join(format!("fairway-h3-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let identity =
@@ -72,6 +78,7 @@ tls={{cert="cert.pem",key="key.pem"}}
 addr="{control}"
 [global]
 workers=1
+max_body_bytes=16
 [[upstreams]]
 name="a"
 hosts=["{a}"]
@@ -109,9 +116,12 @@ upstream="b"
         .unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(identity.cert.der().clone()).unwrap();
-    let mut tls = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut tls =
+        rustls::ClientConfig::builder_with_provider(Arc::new(fairway::tlsfront::provider()))
+            .with_safe_default_protocol_versions()
+            .expect("ring supports default TLS versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     client.set_default_client_config(quinn::ClientConfig::new(Arc::new(
@@ -154,6 +164,22 @@ upstream="b"
         }
         assert_eq!(String::from_utf8(data).unwrap().trim(), body);
     }
+    let req = hyper::Request::builder()
+        .method("POST")
+        .uri("https://a.test/")
+        .body(())
+        .unwrap();
+    let mut upload = sender.send_request(req).await.unwrap();
+    upload
+        .send_data(bytes::Bytes::from_static(b"0123456789"))
+        .await
+        .unwrap();
+    upload
+        .send_data(bytes::Bytes::from_static(b"0123456"))
+        .await
+        .unwrap();
+    upload.finish().await.unwrap();
+    assert_eq!(upload.recv_response().await.unwrap().status(), 413);
     let mut admin = TcpStream::connect(admin_addr).unwrap();
     admin
         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -165,7 +191,7 @@ upstream="b"
     admin.read_to_string(&mut raw).unwrap();
     let stats: serde_json::Value =
         serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
-    assert_eq!(stats["requests_total"], 2);
+    assert_eq!(stats["requests_total"], 3);
     assert_eq!(stats["unmatched"]["codes"]["404"], 1);
     assert_eq!(stats["upstreams"][1]["traffic"]["codes"]["200"], 1);
 }

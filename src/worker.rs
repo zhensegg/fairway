@@ -23,11 +23,12 @@ use crate::core::{Core, Snapshot};
 
 use crate::pool::Pool;
 
-pub type DynBody = http_body_util::combinators::UnsyncBoxBody<Bytes, hyper::Error>;
+pub type DynBody = http_body_util::combinators::UnsyncBoxBody<Bytes, BoxError>;
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 const HOP_BY_HOP: &[&str] = &[
     "connection",
+    "proxy-connection",
     "keep-alive",
     "proxy-authenticate",
     "proxy-authorization",
@@ -42,6 +43,16 @@ pub static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
 static REQ_ID_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn strip_hop_by_hop(hm: &mut HeaderMap) {
+    let named: Vec<_> = hm
+        .get_all("connection")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|name| hyper::header::HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        .collect();
+    for name in named {
+        hm.remove(name);
+    }
     for k in HOP_BY_HOP {
         hm.remove(*k);
     }
@@ -50,7 +61,8 @@ fn strip_hop_by_hop(hm: &mut HeaderMap) {
 pub struct WorkerCtx {
     pub snap: crate::core::SharedSnap,
     pub shard_idx: usize,
-    pub pool: tokio::sync::Mutex<Pool>,
+    pub max_idle: usize,
+    pub idle_timeout: std::time::Duration,
 }
 
 /// Downstream socket: plain TCP or TLS (ALPN-negotiated).
@@ -128,7 +140,7 @@ pub async fn run_worker(
             _ = shutdown.changed() => break,
             s = listener.accept() => match s {
                 Ok((s, _)) => s,
-                Err(_) => break,
+                Err(_) => {tokio::time::sleep(std::time::Duration::from_millis(50)).await; continue;},
             },
         };
         let _ = stream.set_nodelay(true);
@@ -170,28 +182,47 @@ pub async fn run_worker(
 async fn serve_conn(io: ServerIo, ctx: Arc<WorkerCtx>, alpn_h2: bool) {
     let remote = peer_of(&io);
     let svc_ctx = ctx.clone();
-    let service = service_fn(move |req| handle(svc_ctx.clone(), remote, req));
+    let first = Arc::new(tokio::sync::Notify::new());
+    let signal = first.clone();
+    let service = service_fn(move |req| {
+        signal.notify_one();
+        handle(svc_ctx.clone(), remote, req)
+    });
     let snap = ctx.snap.load();
     let http2_only = alpn_h2 || snap.core.http2_only;
     let header_to = snap.core.header_read_timeout;
 
-    let mut builder = auto::Builder::new(TokioExecutor::new());
-    let res = if http2_only {
+    drop(snap);
+    // Hyper starts the HTTP/1 timer after protocol detection. Cover silent
+    // TCP peers and incomplete HTTP/2 prefaces before dispatch as well.
+    let serve = async {
+        let mut builder = auto::Builder::new(TokioExecutor::new());
         builder
-            .http2_only()
-            .serve_connection(TokioIo::new(io), service)
-            .await
-    } else {
-        builder
-            .http1()
-            .pipeline_flush(true)
-            .header_read_timeout(Some(header_to))
-            .timer(TokioTimer::new())
-            .serve_connection(TokioIo::new(io), service)
-            .await
+            .http2()
+            .max_concurrent_streams(100)
+            .max_header_list_size(65536);
+        let res = if http2_only {
+            builder
+                .http2_only()
+                .serve_connection(TokioIo::new(io), service)
+                .await
+        } else {
+            builder
+                .http1()
+                .pipeline_flush(true)
+                .header_read_timeout(Some(header_to))
+                .timer(TokioTimer::new())
+                .serve_connection(TokioIo::new(io), service)
+                .await
+        };
+        if let Err(e) = res {
+            tracing::debug!(target: "fairway", "conn error: {e}");
+        }
     };
-    if let Err(e) = res {
-        tracing::debug!(target: "fairway", "conn error: {e}");
+    tokio::pin!(serve);
+    tokio::select! {
+        _=&mut serve=>{},
+        ok=tokio::time::timeout(header_to,first.notified())=>if ok.is_ok(){serve.await}
     }
 }
 
@@ -214,6 +245,8 @@ fn gen_request_id() -> String {
 
 #[derive(Debug)]
 enum FwdError {
+    BadRequest,
+    UploadTimeout,
     InvalidHost,
     NoRoute,
     NoHealthyHost,
@@ -225,6 +258,8 @@ enum FwdError {
 impl FwdError {
     fn status_code(&self) -> StatusCode {
         match self {
+            FwdError::BadRequest => StatusCode::BAD_REQUEST,
+            FwdError::UploadTimeout => StatusCode::REQUEST_TIMEOUT,
             FwdError::InvalidHost => StatusCode::BAD_REQUEST,
             FwdError::NoRoute => StatusCode::NOT_FOUND,
             FwdError::NoHealthyHost => StatusCode::SERVICE_UNAVAILABLE,
@@ -236,6 +271,8 @@ impl FwdError {
 
     fn label(&self) -> &'static str {
         match self {
+            FwdError::BadRequest => "bad_request",
+            FwdError::UploadTimeout => "upload_timeout",
             FwdError::InvalidHost => "invalid_host",
             FwdError::NoRoute => "no_route",
             FwdError::NoHealthyHost => "no_healthy",
@@ -249,6 +286,8 @@ impl FwdError {
 fn error_response(err: &FwdError, req_id: Option<&str>) -> Response<DynBody> {
     let code = err.status_code();
     let msg = match err {
+        FwdError::BadRequest => "bad request\n",
+        FwdError::UploadTimeout => "upload timeout\n",
         FwdError::InvalidHost => "invalid host\n",
         FwdError::NoRoute => "no route\n",
         FwdError::NoHealthyHost => "no healthy upstream host\n",
@@ -270,6 +309,44 @@ fn error_response(err: &FwdError, req_id: Option<&str>) -> Response<DynBody> {
     .unwrap()
 }
 
+/// Bound a stalled response without imposing a total lifetime on active streams.
+/// Start the timer only when the downstream polls for another frame.
+struct ResponseBody {
+    inner: crate::pool::AnyBody,
+    idle: Option<std::time::Duration>,
+    timer: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl Body for ResponseBody {
+    type Data = Bytes;
+    type Error = BoxError;
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
+        use std::future::Future;
+        if let Poll::Ready(frame) = Pin::new(&mut self.inner).poll_frame(cx) {
+            self.timer = None;
+            return Poll::Ready(frame.map(|f| f.map_err(Into::into)));
+        }
+        if let Some(idle) = self.idle {
+            let timer = self
+                .timer
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(idle)));
+            if timer.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Some(Err("upstream body timeout".into())));
+            }
+        }
+        Poll::Pending
+    }
+}
+
 struct ForwardResult {
     resp: Response<DynBody>,
     upstream_label: String,
@@ -281,7 +358,8 @@ pub(crate) async fn handle<B>(
     req: Request<B>,
 ) -> Result<Response<DynBody>, Infallible>
 where
-    B: Body<Data = Bytes, Error = hyper::Error> + Send + Unpin + 'static,
+    B: Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: Into<BoxError>,
 {
     let start = Instant::now();
     let snap = ctx.snap.load_full();
@@ -361,7 +439,8 @@ where
 /// CONNECT proxying: validate token, answer 200, splice raw bytes to target.
 fn handle_connect<B>(core: Arc<Core>, mut req: Request<B>) -> Response<DynBody>
 where
-    B: Body<Data = Bytes, Error = hyper::Error> + Send + Unpin + 'static,
+    B: Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: Into<BoxError>,
 {
     let Some(tunnel) = &core.tunnel else {
         return plain_status(StatusCode::FORBIDDEN, "tunnel disabled");
@@ -369,12 +448,14 @@ where
     if !tunnel.enabled {
         return plain_status(StatusCode::FORBIDDEN, "tunnel disabled");
     }
-    let ok = req
-        .headers()
-        .get("proxy-authorization")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v == format!("Bearer {}", tunnel.token))
-        .unwrap_or(false);
+    use subtle::ConstantTimeEq;
+    let mut auth = req.headers().get_all("proxy-authorization").iter();
+    let ok = auth.next().is_some_and(|v| {
+        bool::from(
+            v.as_bytes()
+                .ct_eq(format!("Bearer {}", tunnel.token).as_bytes()),
+        )
+    }) && auth.next().is_none();
     if !ok {
         return plain_status(
             StatusCode::PROXY_AUTHENTICATION_REQUIRED,
@@ -382,6 +463,7 @@ where
         );
     }
 
+    let timeout = core.header_read_timeout;
     let authority = req.uri().to_string();
     if !authority.contains(':') {
         return plain_status(StatusCode::BAD_GATEWAY, "CONNECT requires host:port");
@@ -395,13 +477,14 @@ where
                 return;
             }
         };
-        let target = match TcpStream::connect(&authority).await {
-            Ok(t) => {
+        let target = match tokio::time::timeout(timeout, TcpStream::connect(&authority)).await {
+            Err(_) => return,
+            Ok(Ok(t)) => {
                 let _ = t.set_nodelay(true);
                 t
             }
-            Err(e) => {
-                tracing::debug!(target: "fairway", "connect target {authority}: {e}");
+            Ok(Err(e)) => {
+                tracing::debug!(target: "fairway", "connect target: {e}");
                 return;
             }
         };
@@ -428,6 +511,60 @@ fn plain_status(code: StatusCode, msg: &'static str) -> Response<DynBody> {
         .unwrap()
 }
 
+const READING: usize = 0;
+const DONE: usize = 1;
+const TOO_LARGE: usize = 2;
+const MALFORMED: usize = 3;
+
+/// Enforce the budget on decoded data frames, including H2 requests without
+/// Content-Length. Signal downstream errors separately from upstream failures.
+struct GuardBody<B> {
+    inner: B,
+    remaining: u64,
+    state: Arc<AtomicUsize>,
+}
+impl<B: Body<Data = Bytes> + Unpin> Body for GuardBody<B>
+where
+    B::Error: Into<BoxError>,
+{
+    type Data = Bytes;
+    type Error = BoxError;
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
+        let frame = std::task::ready!(Pin::new(&mut self.inner).poll_frame(cx));
+        let frame = match frame {
+            Some(Ok(frame)) => frame,
+            Some(Err(e)) => {
+                self.state.store(MALFORMED, Relaxed);
+                return Poll::Ready(Some(Err(e.into())));
+            }
+            None => {
+                self.state.store(DONE, Relaxed);
+                return Poll::Ready(None);
+            }
+        };
+        if let Some(data) = frame.data_ref() {
+            let Some(left) = self.remaining.checked_sub(data.len() as u64) else {
+                self.state.store(TOO_LARGE, Relaxed);
+                return Poll::Ready(Some(Err("body limit exceeded".into())));
+            };
+            self.remaining = left;
+        }
+        if self.inner.is_end_stream() {
+            self.state.store(DONE, Relaxed);
+        }
+        Poll::Ready(Some(Ok(frame)))
+    }
+}
+
 async fn forward<B>(
     ctx: &WorkerCtx,
     snap: &Arc<Snapshot>,
@@ -436,7 +573,8 @@ async fn forward<B>(
     observation: &mut crate::stats::Observation<'_>,
 ) -> Result<ForwardResult, FwdError>
 where
-    B: Body<Data = Bytes, Error = hyper::Error> + Send + 'static,
+    B: Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: Into<BoxError>,
 {
     let core: &Core = &snap.core;
     let shard = &snap.registry.shards[ctx.shard_idx];
@@ -456,6 +594,18 @@ where
         .ok_or(FwdError::NoRoute)?;
     observation.route(upstream.idx);
 
+    let has_body = !body.is_end_stream();
+    let transfer = parts.headers.get_all("transfer-encoding");
+    if transfer.iter().count() > 1
+        || transfer
+            .iter()
+            .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"chunked"))
+        || (parts.headers.contains_key("content-length")
+            && parts.headers.contains_key("transfer-encoding"))
+        || parts.headers.get_all("host").iter().count() > 1
+    {
+        return Err(FwdError::BadRequest);
+    }
     // body size limit on content-length fast path
     let clen = parts
         .headers
@@ -467,6 +617,9 @@ where
     }
 
     strip_hop_by_hop(&mut parts.headers);
+    parts.headers.remove("expect"); // downstream handles Continue
+    parts.headers.remove("forwarded");
+    parts.headers.remove("x-real-ip");
 
     // XFF with trusted-proxy logic
     let ip = remote.map(|r| r.ip().to_string());
@@ -525,8 +678,14 @@ where
         }
     }
     parts.uri = uri.build().map_err(|_| FwdError::Backend)?;
-    let has_body = parts.headers.contains_key("content-length")
-        || parts.headers.contains_key("transfer-encoding");
+    if has_body
+        && !parts.headers.contains_key("content-length")
+        && upstream.protocol == crate::config::Protocol::Http1
+    {
+        parts
+            .headers
+            .insert("transfer-encoding", HeaderValue::from_static("chunked"));
+    }
     let idempotent = matches!(
         parts.method,
         Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE
@@ -548,10 +707,17 @@ where
 
     let _active = crate::stats::Active::new(&actives[host_idx]);
     shard.host_requests[upstream.idx][host_idx].fetch_add(1, Relaxed);
-    let mut base_req = Some(Request::from_parts(parts, body.boxed_unsync()));
+    let state = Arc::new(AtomicUsize::new(if has_body { READING } else { DONE }));
+    let upload = GuardBody {
+        inner: body,
+        remaining: core.max_body_bytes,
+        state: state.clone(),
+    };
+    let mut base_req = Some(Request::from_parts(parts, upload.boxed_unsync()));
+    let start = Instant::now();
     let result = loop {
         attempt += 1;
-        let out_req: Request<crate::pool::AnyBody> = match base_req.take() {
+        let out_req: Request<crate::pool::Upload> = match base_req.take() {
             Some(original) => original,
             None => Request::from_parts(
                 retry_head.clone().expect("only retry bodyless requests"),
@@ -562,21 +728,22 @@ where
         };
 
         let fut = {
-            let pool = &ctx.pool;
+            let pool = shard.pools[upstream.idx][host_idx]
+                .get_or_init(|| Pool::new(ctx.max_idle, ctx.idle_timeout));
             let addr = host.addr;
             let proto = upstream.protocol;
             let tls = upstream.tls.clone();
             let sn = host.authority.host().to_string();
-            async move {
-                let mut pool = pool.lock().await;
-                pool.request(addr, proto, tls.as_ref(), &sn, out_req).await
-            }
+            async move { pool.request(addr, proto, tls.as_ref(), &sn, out_req).await }
         };
 
         let sent = match core.request_timeout {
-            Some(d) => match tokio::time::timeout(d, fut).await {
+            Some(d) => match tokio::time::timeout(d.saturating_sub(start.elapsed()), fut).await {
                 Ok(inner) => inner,
                 Err(_elapsed) => {
+                    if state.load(Relaxed) == READING {
+                        break Err(FwdError::UploadTimeout);
+                    }
                     host.mark_failure();
                     host.errors.fetch_add(1, Relaxed);
                     break Err(FwdError::Timeout);
@@ -585,6 +752,11 @@ where
             None => fut.await,
         };
 
+        match state.load(Relaxed) {
+            TOO_LARGE => break Err(FwdError::BodyTooLarge),
+            MALFORMED => break Err(FwdError::BadRequest),
+            _ => {}
+        }
         match sent {
             Ok(resp) => {
                 host.note_status(resp.status().as_u16());
@@ -607,7 +779,15 @@ where
             rparts.version = downstream_version;
             strip_hop_by_hop(&mut rparts.headers);
             Ok(ForwardResult {
-                resp: Response::from_parts(rparts, rbody.boxed_unsync()),
+                resp: Response::from_parts(
+                    rparts,
+                    ResponseBody {
+                        inner: rbody,
+                        idle: core.request_timeout,
+                        timer: None,
+                    }
+                    .boxed_unsync(),
+                ),
                 upstream_label: host.authority.as_str().to_string(),
             })
         }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use bytes::{Buf, Bytes};
 use h3::server::RequestStream;
-use http_body_util::{BodyExt, Full};
+use http_body_util::BodyExt;
 
 use hyper::{Request, Response};
 use tokio::sync::watch;
@@ -35,6 +35,27 @@ where
     Ok(())
 }
 
+// Feed QUIC DATA through the same streaming upload budget as HTTP/1 and HTTP/2.
+// Backpressure stays with the transport rather than buffering entire requests.
+struct H3Upload<S>(RequestStream<S, Bytes>);
+impl<S: h3::quic::RecvStream + Unpin> hyper::body::Body for H3Upload<S> {
+    type Data = Bytes;
+    type Error = BoxError;
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
+        use std::task::{ready, Poll};
+        Poll::Ready(match ready!(self.0.poll_recv_data(cx)) {
+            Ok(Some(mut chunk)) => Some(Ok(hyper::body::Frame::data(
+                chunk.copy_to_bytes(chunk.remaining()),
+            ))),
+            Ok(None) => None,
+            Err(e) => Some(Err(e.into())),
+        })
+    }
+}
+
 async fn handle_h3_request<S>(
     ctx: Arc<WorkerCtx>,
     remote: SocketAddr,
@@ -43,39 +64,10 @@ async fn handle_h3_request<S>(
 ) -> Result<(), BoxError>
 where
     S: h3::quic::BidiStream<Bytes>,
+    S::RecvStream: Send + Unpin + 'static,
 {
-    let max_body = ctx.snap.load().core.max_body_bytes;
-    let (parts, _) = req.into_parts();
-
-    // split(): (send half, recv half)
-    let (send_half, mut recv_half) = stream.split();
-
-    // Buffer the full request body (bounded by max_body_bytes).
-    let mut body_buf: Vec<u8> = Vec::new();
-    loop {
-        match recv_half.recv_data().await {
-            Ok(Some(mut chunk)) => {
-                if body_buf.len() as u64 + chunk.remaining() as u64 > max_body {
-                    return Err("h3 request body exceeds max_body_bytes".into());
-                }
-                while chunk.has_remaining() {
-                    let seg = chunk.chunk();
-                    body_buf.extend_from_slice(seg);
-                    chunk.advance(seg.len());
-                }
-            }
-            Ok(None) => break,
-            Err(e) => return Err(Box::new(e)),
-        }
-    }
-
-    let req_in: Request<DynBody> = Request::from_parts(
-        parts,
-        Full::new(Bytes::from(body_buf))
-            .map_err(|never| match never {})
-            .boxed_unsync(),
-    );
-
+    let (send_half, recv_half) = stream.split();
+    let req_in = req.map(|_| H3Upload(recv_half));
     // Shared pipeline with the TCP path (routing, retries, breaker, access log).
     let resp = crate::worker::handle(ctx, Some(remote), req_in).await?;
 
@@ -128,15 +120,20 @@ pub async fn run_on(
             },
         };
         let remote: SocketAddr = incoming.remote_address();
-        let conn = match incoming.await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::debug!(target: "fairway", "h3 connect failed: {e}");
-                continue;
-            }
+        let (limit, timeout) = {
+            let snapshot = ctx.snap.load();
+            (snapshot.core.max_conns, snapshot.core.header_read_timeout)
+        };
+        let Some(guard) = crate::worker::ConnGuard::acquire(limit) else {
+            incoming.refuse();
+            continue;
         };
         let ctx = ctx.clone();
         tokio::spawn(async move {
+            let _guard = guard;
+            let Ok(Ok(conn)) = tokio::time::timeout(timeout, incoming).await else {
+                return;
+            };
             let mut h3conn =
                 match h3::server::Connection::new(h3_quinn::Connection::new(conn)).await {
                     Ok(c) => c,
@@ -150,7 +147,12 @@ pub async fn run_on(
                     Ok(Some(resolver)) => {
                         let ctx = ctx.clone();
                         tokio::spawn(async move {
-                            match resolver.resolve_request().await {
+                            let Ok(resolved) =
+                                tokio::time::timeout(timeout, resolver.resolve_request()).await
+                            else {
+                                return;
+                            };
+                            match resolved {
                                 Ok((req, stream)) => {
                                     if let Err(e) =
                                         handle_h3_request(ctx, remote, req, stream).await

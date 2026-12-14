@@ -46,7 +46,7 @@ custom agents behind CDNs.
 ```toml
 [tunnel]
 enabled = true
-token   = "use-a-long-random-string"
+token   = "<generate locally>"  # Replace with 32+ random ASCII characters before enabling.
 ```
 
 ```bash

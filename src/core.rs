@@ -108,9 +108,9 @@ fn build_client_connector(ca_path: Option<&str>) -> Result<tokio_rustls::TlsConn
         }
         Some(path) => {
             let pem = std::fs::read(path).map_err(|e| format!("ca_cert {path}: {e}"))?;
-            let mut rd = std::io::BufReader::new(pem.as_slice());
+            use rustls::pki_types::{pem::PemObject, CertificateDer};
             let mut roots = rustls::RootCertStore::empty();
-            for c in rustls_pemfile::certs(&mut rd) {
+            for c in CertificateDer::pem_slice_iter(&pem) {
                 let c = c.map_err(|e| format!("ca_cert {path}: {e}"))?;
                 roots.add(c).map_err(|e| format!("ca_cert {path}: {e}"))?;
             }
@@ -118,7 +118,9 @@ fn build_client_connector(ca_path: Option<&str>) -> Result<tokio_rustls::TlsConn
         }
     };
     Ok(tokio_rustls::TlsConnector::from(Arc::new(
-        rustls::ClientConfig::builder()
+        rustls::ClientConfig::builder_with_provider(Arc::new(crate::tlsfront::provider()))
+            .with_safe_default_protocol_versions()
+            .expect("ring supports default TLS versions")
             .with_root_certificates(roots)
             .with_no_client_auth(),
     )))
@@ -153,7 +155,6 @@ pub fn build_upstreams(cfg: &Config) -> Result<Vec<Arc<Upstream>>, String> {
                 hosts,
                 retries: u.retries,
                 tls_enabled: u.tls,
-                ca_cert_path: u.ca_cert.clone(),
                 tls,
             }))
         })

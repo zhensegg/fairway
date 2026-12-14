@@ -24,7 +24,7 @@ services:
         prefix = ["docker", "compose", "-p", project, "-f", "docker-compose.yml", "-f", str(overlay)]
 
         def compose(*args, **opts):
-            return subprocess.run(prefix + list(args), check=True, text=True, **opts)
+            return subprocess.run(prefix + list(args), check=opts.pop("check", True), text=True, **opts)
 
         def get(*args):
             return compose("exec", "-T", "fairway", *args, capture_output=True).stdout.strip()
@@ -53,7 +53,7 @@ services:
         config = """[listeners.http]
 addr="0.0.0.0:8080"
 [admin]
-addr="0.0.0.0:9999"
+addr="127.0.0.1:9999"
 [global]
 pool_max_idle=128
 [[upstreams]]
@@ -76,6 +76,11 @@ upstream="two"
             compose("up", "-d", "--no-build", "--pull", "never")
             wait_ready()
             assert get("id", "-u") != "0"
+            # Same Docker network, separate container. Only the data port is reachable.
+            peer = compose("exec", "-T", "upstream1", "curl", "--max-time", "3", "--noproxy", "*",
+                           "-sS", "-o", "/dev/null", "-w", "%{http_code}", "http://fairway:9999/healthz",
+                           capture_output=True, check=False)
+            assert peer.returncode == 7 and peer.stdout == "000", peer
             assert "configuration OK" in get("fairway", "check", "/etc/fairway/config.toml")
             put(config)
             result = get("curl", "-sS", "-X", "POST", "http://127.0.0.1:9999/reload")

@@ -168,15 +168,16 @@ pub struct TlsConfig {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Admin {
     pub addr: String,
-    /// Bearer token for /stats,/upstreams,/metrics,/reload. Empty = open (dev only).
+    /// Bearer token for /stats,/upstreams,/metrics,/reload. Empty allowed only on standalone loopback.
     #[serde(default)]
     pub token: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Global {
     /// 0 = auto (number of CPUs). Thread-per-core: each worker has its own
     /// accept loop, LB state and connection pool.
@@ -187,7 +188,10 @@ pub struct Global {
     /// Passive cooldown: host is skipped for this long after a failed request.
     pub passive_cooldown_secs: u64,
     /// None = no timeout. Accepts ms number or the string "null".
-    #[serde(default, deserialize_with = "deserialize_opt_ms")]
+    #[serde(
+        default = "default_request_timeout",
+        deserialize_with = "deserialize_opt_ms"
+    )]
     pub request_timeout_ms: Option<u64>,
     /// Slowloris protection: max time to receive full request head.
     pub header_read_timeout_ms: u64,
@@ -223,6 +227,10 @@ impl Default for Global {
             trusted_proxies: Vec::new(),
         }
     }
+}
+
+fn default_request_timeout() -> Option<u64> {
+    Global::default().request_timeout_ms
 }
 
 fn deserialize_opt_ms<'de, D>(d: D) -> Result<Option<u64>, D::Error>
@@ -366,9 +374,42 @@ impl Config {
         {
             return Err("listeners.http.addr must be an IP address with a port".into());
         }
-        if !valid_endpoint(&self.admin.addr) {
-            return Err("admin.addr must be a host with a port".into());
+        let admin = self
+            .admin
+            .addr
+            .parse::<std::net::SocketAddr>()
+            .map_err(|_| "admin.addr must be a numeric IP and port")?;
+        if admin.port() == 0 {
+            return Err("admin.addr requires a nonzero port".into());
         }
+        let strong =
+            |s: &str| (32..=256).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_graphic());
+        if (!admin.ip().is_loopback() || !self.admin.token.is_empty()) && !strong(&self.admin.token)
+        {
+            return Err("admin.token requires 32-256 printable non-space ASCII bytes outside tokenless loopback".into());
+        }
+        if self
+            .tunnel
+            .as_ref()
+            .is_some_and(|t| t.enabled && !strong(&t.token))
+        {
+            return Err(
+                "enabled tunnel requires a private token of 32-256 printable non-space ASCII bytes"
+                    .into(),
+            );
+        }
+        let g = &self.global;
+        if g.max_conns == 0
+            || g.workers > 1024
+            || g.max_body_bytes > usize::MAX as u64
+            || g.passive_cooldown_secs > 86400
+            || !(100..=300_000).contains(&g.header_read_timeout_ms)
+            || g.request_timeout_ms
+                .is_some_and(|ms| !(1..=86400000).contains(&ms))
+        {
+            return Err("invalid global limits or timeouts".into());
+        }
+        crate::core::TrustedProxies::parse(&g.trusted_proxies)?;
         if self.listeners.http.http3 && self.listeners.http.tls.is_none() && self.acme.is_none() {
             return Err(
                 "http3 = true requires listeners.http.tls or [acme] (QUIC always uses TLS 1.3)"
@@ -397,7 +438,7 @@ impl Config {
                 return Err("[acme]: ca_root requires directory_url".into());
             }
             if !acme.email.contains('@') {
-                return Err(format!("[acme]: email {:?} looks invalid", acme.email).into());
+                return Err("[acme]: invalid contact email".into());
             }
         }
         for s in &self.listeners.sni {

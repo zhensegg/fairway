@@ -60,6 +60,7 @@ impl Traffic {
 }
 
 pub struct Shard {
+    pub pools: Vec<Vec<std::sync::OnceLock<crate::pool::Pool>>>,
     pub lb: crate::lb::LbLocal,
     pub in_flight: AtomicUsize,
     pub host_requests: Vec<Vec<AtomicU64>>,
@@ -78,6 +79,10 @@ impl Shard {
                 .collect()
         };
         Self {
+            pools: topology
+                .iter()
+                .map(|n| (0..*n).map(|_| std::sync::OnceLock::new()).collect())
+                .collect(),
             lb: crate::lb::LbLocal::new(topology.len()),
             in_flight: AtomicUsize::new(0),
             host_requests: topology

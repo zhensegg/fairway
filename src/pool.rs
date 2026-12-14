@@ -1,7 +1,7 @@
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -19,8 +19,9 @@ use crate::config::Protocol;
 
 pub type AnyBody = http_body_util::combinators::UnsyncBoxBody<Bytes, hyper::Error>;
 
-type H1Tx = http1::SendRequest<AnyBody>;
-type H2Tx = http2::SendRequest<AnyBody>;
+pub type Upload = http_body_util::combinators::UnsyncBoxBody<Bytes, crate::worker::BoxError>;
+type H1Tx = http1::SendRequest<Upload>;
+type H2Tx = http2::SendRequest<Upload>;
 
 /// Client-side socket: plain TCP or TLS (tokio-rustls).
 pub enum UpStream {
@@ -124,11 +125,12 @@ struct HostPool {
     h2: Option<H2Tx>,
 }
 
-/// Per-worker connection pool. Never shared across threads.
+/// One pool per snapshot, worker and target. Only lock for checkout/return,
+/// never while opening a connection, sending a body or waiting for a response.
 pub struct Pool {
     max_idle: usize,
     idle_timeout: Duration,
-    hosts: HashMap<SocketAddr, HostPool>,
+    idle: Mutex<HostPool>,
 }
 
 impl Pool {
@@ -136,7 +138,7 @@ impl Pool {
         Self {
             max_idle,
             idle_timeout,
-            hosts: HashMap::new(),
+            idle: Mutex::default(),
         }
     }
 
@@ -169,12 +171,12 @@ impl Pool {
     }
 
     pub async fn request(
-        &mut self,
+        &self,
         addr: SocketAddr,
         protocol: Protocol,
         tls: Option<&Arc<TlsConnector>>,
         server_name: &str,
-        req: Request<AnyBody>,
+        req: Request<Upload>,
     ) -> Result<Response<AnyBody>, ConnError> {
         match protocol {
             Protocol::Http1 => self.h1_request(addr, tls, server_name, req).await,
@@ -182,78 +184,51 @@ impl Pool {
         }
     }
 
-    fn take_idle(&mut self, addr: SocketAddr) -> Option<Idle> {
-        let hp = self.hosts.get_mut(&addr)?;
-        while let Some(idle) = hp.h1.back() {
-            if idle.pushed_at.elapsed() > self.idle_timeout {
-                hp.h1.pop_back();
-            } else {
-                break;
+    fn take_idle(&self) -> Option<H1Tx> {
+        let mut hp = self.idle.lock().unwrap();
+        while let Some(idle) = hp.h1.pop_back() {
+            if idle.pushed_at.elapsed() <= self.idle_timeout && idle.tx.is_ready() {
+                return Some(idle.tx);
             }
         }
-        hp.h1.pop_back()
+        None
     }
-
-    fn push_idle(&mut self, addr: SocketAddr, tx: H1Tx) {
-        let hp = self.hosts.entry(addr).or_default();
-        if hp.h1.len() >= self.max_idle {
-            return; // over limit: dropping tx closes the conn
+    fn push_idle(&self, tx: H1Tx) {
+        let mut hp = self.idle.lock().unwrap();
+        if hp.h1.len() < self.max_idle {
+            hp.h1.push_back(Idle {
+                tx,
+                pushed_at: Instant::now(),
+            });
         }
-        hp.h1.push_back(Idle {
-            tx,
-            pushed_at: Instant::now(),
-        });
     }
 
-    /// Reuse gate: a pooled tx becomes usable again once its previous response
-    /// body is fully drained; `ready()` errors evict dead conns.
     async fn h1_request(
-        &mut self,
+        &self,
         addr: SocketAddr,
         tls: Option<&Arc<TlsConnector>>,
         server_name: &str,
-        req: Request<AnyBody>,
+        req: Request<Upload>,
     ) -> Result<Response<AnyBody>, ConnError> {
-        for _attempt in 0..2 {
-            let mut tx = match self.take_idle(addr) {
-                Some(mut idle) => match idle.tx.ready().await {
-                    Ok(()) => idle.tx,
-                    Err(_) => continue, // dead pooled conn, retry (req untouched)
-                },
-                None => self.connect_h1(addr, tls, server_name).await?,
-            };
-            match tx.send_request(req).await {
-                Ok(resp) => {
-                    // Reusable once this body drains; next user gates on ready().
-                    self.push_idle(addr, tx);
-                    return Ok(resp.map(|b| b.boxed_unsync()));
-                }
-                Err(_) => {
-                    // conn broken mid-send: request is consumed, caller decides on retry
-                    return Err(ConnError::Exhausted);
-                }
-            }
-        }
-        Err(ConnError::Exhausted)
-    }
-
-    fn take_h2(&mut self, addr: SocketAddr) -> Option<H2Tx> {
-        self.hosts.get_mut(&addr)?.h2.take()
-    }
-
-    fn put_h2(&mut self, addr: SocketAddr, tx: H2Tx) {
-        self.hosts.entry(addr).or_default().h2 = Some(tx);
+        let mut tx = match self.take_idle() {
+            Some(tx) => tx,
+            None => self.connect_h1(addr, tls, server_name).await?,
+        };
+        let response = tx.send_request(req).await?;
+        self.push_idle(tx);
+        Ok(response.map(|body| body.boxed_unsync()))
     }
 
     async fn h2_request(
-        &mut self,
+        &self,
         addr: SocketAddr,
         tls: Option<&Arc<TlsConnector>>,
         server_name: &str,
-        req: Request<AnyBody>,
+        req: Request<Upload>,
     ) -> Result<Response<AnyBody>, ConnError> {
         for _attempt in 0..2 {
-            let mut tx = match self.take_h2(addr) {
+            let cached = self.idle.lock().unwrap().h2.take();
+            let mut tx = match cached {
                 Some(tx) => tx,
                 None => match self.connect_h2(addr, tls, server_name).await {
                     Ok(t) => t,
@@ -265,7 +240,7 @@ impl Pool {
             }
             match tx.send_request(req).await {
                 Ok(resp) => {
-                    self.put_h2(addr, tx);
+                    self.idle.lock().unwrap().h2 = Some(tx);
                     return Ok(resp.map(|b| b.boxed_unsync()));
                 }
                 Err(_) => {

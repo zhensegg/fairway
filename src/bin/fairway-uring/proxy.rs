@@ -24,7 +24,7 @@ pub struct Shared {
     pub snap: fairway::core::SharedSnap,
     pub shard_idx: usize,
     pub shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub pools: RefCell<HashMap<SocketAddr, VecDeque<(CliIo, Instant)>>>,
+    pub pools: RefCell<HashMap<usize, VecDeque<(CliIo, Instant)>>>,
     pub max_idle: usize,
     pub idle_timeout: std::time::Duration,
     /// Cached monoio TLS artifacts, invalidated when the snapshot changes.
@@ -37,7 +37,6 @@ pub struct TlsCache {
     pin: Option<Arc<fairway::core::Core>>,
     /// Server config with ALPN narrowed to http/1.1 (no h2 codec on uring).
     server: Option<Arc<rustls::ServerConfig>>,
-    clients: HashMap<usize, Arc<MonoConnector>>,
 }
 
 impl Shared {
@@ -53,63 +52,16 @@ impl Shared {
                 sc.alpn_protocols.retain(|p| p != b"h2");
                 Arc::new(sc)
             });
-            cache.clients.clear();
-            for up in &snap.core.upstreams {
-                if !up.tls_enabled {
-                    continue;
-                }
-                match build_mono_connector(up.ca_cert_path.as_deref()) {
-                    Ok(c) => {
-                        cache.clients.insert(up.idx, Arc::new(c));
-                    }
-                    Err(e) => {
-                        tracing::error!(target: "fairway", "upstream {}: tls disabled: {e}", up.name);
-                    }
-                }
-            }
+            self.pools.borrow_mut().clear();
         }
         drop(snap);
         drop(cache);
         RefCell::borrow(&self.tls_cache)
     }
 
-    fn client_tls(&self, up_idx: usize) -> Option<Arc<MonoConnector>> {
-        self.tls_view().clients.get(&up_idx).cloned()
-    }
-}
-
-fn build_mono_connector(ca_path: Option<&str>) -> Result<MonoConnector, String> {
-    let roots = match ca_path {
-        None => {
-            let mut roots = rustls::RootCertStore::empty();
-            let loaded = rustls_native_certs::load_native_certs();
-            for cert in &loaded.certs {
-                let _ = roots.add(cert.clone());
-            }
-            roots
-        }
-        Some(path) => {
-            let pem = std::fs::read(path).map_err(|e| format!("ca_cert {path}: {e}"))?;
-            let mut rd = std::io::BufReader::new(pem.as_slice());
-            let mut roots = rustls::RootCertStore::empty();
-            for c in rustls_pemfile::certs(&mut rd) {
-                let c = c.map_err(|e| format!("ca_cert {path}: {e}"))?;
-                roots.add(c).map_err(|e| format!("ca_cert {path}: {e}"))?;
-            }
-            roots
-        }
-    };
-    Ok(MonoConnector::from(Arc::new(
-        rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    )))
-}
-
-impl Shared {
-    fn take_idle(&self, addr: SocketAddr) -> Option<CliIo> {
+    fn take_idle(&self, host: &Arc<Host>) -> Option<CliIo> {
         let mut p = self.pools.borrow_mut();
-        let q = p.get_mut(&addr)?;
+        let q = p.get_mut(&(Arc::as_ptr(host) as usize))?;
         let now = Instant::now();
         while let Some((_, t)) = q.back() {
             if now.duration_since(*t) > self.idle_timeout {
@@ -121,7 +73,16 @@ impl Shared {
         q.pop_back().map(|(s, _)| s)
     }
 
-    fn put_idle(&self, addr: SocketAddr, s: CliIo) {
+    fn put_idle(&self, host: &Arc<Host>, s: CliIo) {
+        // A request from a retired snapshot must never refill the current pool.
+        if !self.tls_cache.borrow().pin.as_ref().is_some_and(|core| {
+            core.upstreams
+                .iter()
+                .any(|up| up.hosts.iter().any(|h| Arc::ptr_eq(h, host)))
+        }) {
+            return;
+        }
+        let addr = Arc::as_ptr(host) as usize;
         let mut p = self.pools.borrow_mut();
         let q = p.entry(addr).or_default();
         if q.len() < self.max_idle {
@@ -248,6 +209,7 @@ impl AsyncWriteRent for CliIo {
 unsafe impl Split for CliIo {}
 
 struct Conn<Io> {
+    idle: Option<std::time::Duration>,
     s: Io,
     buf: Vec<u8>,
 }
@@ -256,12 +218,14 @@ impl Conn<SrvIo> {
     fn new(s: TcpStream) -> Self {
         Self {
             s: SrvIo::Plain(s),
+            idle: None,
             buf: Vec::with_capacity(BUF_CHUNK),
         }
     }
     fn from_tls(s: monoio_rustls::ServerTlsStream<TcpStream>) -> Self {
         Self {
             s: SrvIo::Tls(Box::new(s)),
+            idle: None,
             buf: Vec::with_capacity(BUF_CHUNK),
         }
     }
@@ -271,18 +235,21 @@ impl Conn<CliIo> {
     fn new(s: TcpStream) -> Self {
         Self {
             s: CliIo::Plain(s),
+            idle: None,
             buf: Vec::with_capacity(BUF_CHUNK),
         }
     }
     fn from_tls(s: monoio_rustls::ClientTlsStream<TcpStream>) -> Self {
         Self {
             s: CliIo::Tls(Box::new(s)),
+            idle: None,
             buf: Vec::with_capacity(BUF_CHUNK),
         }
     }
     fn from_pool(s: CliIo) -> Self {
         Self {
             s,
+            idle: None,
             buf: Vec::with_capacity(BUF_CHUNK),
         }
     }
@@ -293,7 +260,12 @@ async fn fill<I: AsyncReadRent>(c: &mut Conn<I>) -> std::io::Result<usize> {
         c.buf.reserve(BUF_CHUNK);
     }
     let taken = std::mem::take(&mut c.buf);
-    let (r, b) = c.s.read(taken).await;
+    let (r, b) = match c.idle {
+        Some(d) => monoio::time::timeout(d, c.s.read(taken))
+            .await
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?,
+        None => c.s.read(taken).await,
+    };
     c.buf = b;
     r
 }
@@ -341,6 +313,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 struct ReqHead {
     method: Vec<u8>,
     path: Vec<u8>,
+    invalid: bool,
     v10: bool,
     client_keep: bool,
     content_length: Option<u64>,
@@ -362,14 +335,12 @@ fn parse_req(req: &httparse::Request<'_, '_>) -> ReqHead {
         let name = h.name.as_bytes();
         let val = h.value.to_vec();
         if name.eq_ignore_ascii_case(b"content-length") {
-            out.content_length = std::str::from_utf8(&val)
-                .ok()
-                .and_then(|s| s.trim().parse().ok());
+            out.invalid |= out.content_length.is_some() || !val.iter().all(u8::is_ascii_digit);
+            out.content_length = std::str::from_utf8(&val).ok().and_then(|v| v.parse().ok());
+            out.invalid |= out.content_length.is_none();
         } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
-            let low = val.to_ascii_lowercase();
-            if low.windows(7).any(|w| w == b"chunked") {
-                out.chunked = true;
-            }
+            out.invalid |= out.v10 || out.chunked || !val.eq_ignore_ascii_case(b"chunked");
+            out.chunked = true;
         } else if name.eq_ignore_ascii_case(b"connection") {
             let low = val.to_ascii_lowercase();
             if low.windows(5).any(|w| w == b"close") {
@@ -390,6 +361,8 @@ fn parse_req(req: &httparse::Request<'_, '_>) -> ReqHead {
         }
         out.hdrs.push((name.to_ascii_lowercase(), val));
     }
+    out.invalid |= (out.chunked && out.content_length.is_some())
+        || out.hdrs.iter().filter(|(k, _)| k == b"host").count() > 1;
     out
 }
 
@@ -403,6 +376,9 @@ async fn read_request<I: AsyncReadRent>(
             let mut req = httparse::Request::new(&mut hdrs);
             match req.parse(&c.buf).map_err(|e| io_err(&e.to_string()))? {
                 httparse::Status::Complete(n) => {
+                    if n > MAX_HEAD {
+                        return Err(io_err("request head too large"));
+                    }
                     let head = parse_req(&req);
                     c.buf.drain(..n);
                     return Ok(Some(head));
@@ -429,6 +405,11 @@ async fn read_request<I: AsyncReadRent>(
 
 const STRIP_REQ: &[&[u8]] = &[
     b"host",
+    b"expect",
+    b"proxy-authorization",
+    b"proxy-authenticate",
+    b"forwarded",
+    b"x-real-ip",
     b"connection",
     b"keep-alive",
     b"upgrade",
@@ -455,7 +436,21 @@ fn build_upstream_head(req: &ReqHead, host_authority: &str, xff: &str) -> Vec<u8
     o.extend_from_slice(&req.path);
     o.extend_from_slice(b" HTTP/1.1\r\n");
     for (n, v) in &req.hdrs {
-        if n == b"x-forwarded-for" {
+        let nominated = req
+            .hdrs
+            .iter()
+            .filter(|(k, _)| k == b"connection")
+            .any(|(_, v)| {
+                v.split(|b| *b == b',')
+                    .any(|name| name.trim_ascii().eq_ignore_ascii_case(n))
+            });
+        if n == b"x-forwarded-for"
+            || (nominated
+                && !matches!(
+                    n.as_slice(),
+                    b"transfer-encoding" | b"content-length" | b"upgrade" | b"connection"
+                ))
+        {
             continue;
         }
         let is_hop = STRIP_REQ.iter().any(|s| n == *s);
@@ -515,6 +510,7 @@ async fn relay_exact<A: AsyncReadRent, B: AsyncWriteRent>(
 async fn relay_chunked<A: AsyncReadRent, B: AsyncWriteRent>(
     src: &mut Conn<A>,
     dst: &mut Conn<B>,
+    mut remaining: u64,
 ) -> std::io::Result<()> {
     loop {
         // size line
@@ -526,7 +522,7 @@ async fn relay_chunked<A: AsyncReadRent, B: AsyncWriteRent>(
             if r == 0 {
                 return Err(io_err("eof in chunk size"));
             }
-            if src.buf.len() > 16384 {
+            if src.buf.len() > 16384 && find(&src.buf, b"\r\n").is_none() {
                 return Err(io_err("chunk size line too long"));
             }
         };
@@ -535,23 +531,35 @@ async fn relay_chunked<A: AsyncReadRent, B: AsyncWriteRent>(
             Some(p) => &line[..p],
             None => line,
         };
-        let s: u64 = std::str::from_utf8(hex_part)
-            .map_err(|_| io_err("bad chunk size"))?
-            .trim()
-            .parse()
-            .map_err(|_| io_err("bad chunk size"))?;
+        if line_end > 16384 || !hex_part.iter().all(u8::is_ascii_hexdigit) {
+            return Err(io_err("invalid chunk size"));
+        }
+        let s = u64::from_str_radix(
+            std::str::from_utf8(hex_part).map_err(|_| io_err("bad chunk"))?,
+            16,
+        )
+        .map_err(|_| io_err("bad chunk size"))?;
+        remaining = remaining
+            .checked_sub(s)
+            .ok_or(std::io::ErrorKind::FileTooLarge)?;
         src.buf.drain(..line_end + 2);
         send(&mut dst.s, format!("{s:x}\r\n").into_bytes()).await?;
         if s == 0 {
-            // consume trailers until blank line, then emit terminator CRLF
+            let mut trailer_budget = MAX_HEAD;
             loop {
                 if let Some(p) = find(&src.buf, b"\r\n") {
+                    trailer_budget = trailer_budget
+                        .checked_sub(p + 2)
+                        .ok_or_else(|| io_err("trailers too large"))?;
                     let empty = p == 0;
                     src.buf.drain(..p + 2);
                     if empty {
                         break;
                     }
                 } else {
+                    if src.buf.len() >= trailer_budget {
+                        return Err(io_err("trailers too large"));
+                    }
                     let r = fill(src).await?;
                     if r == 0 {
                         return Err(io_err("eof in trailers"));
@@ -594,6 +602,11 @@ async fn forward_once(
     let snap = sh.snap.load_full();
     let shard = &snap.registry.shards[sh.shard_idx];
     let mut observation = shard.start();
+    if req.invalid {
+        observation.finish(400, true);
+        write_error(down, 400, "invalid request").await?;
+        return Ok(false);
+    }
     let hosts = req
         .hdrs
         .iter()
@@ -640,21 +653,40 @@ async fn forward_once(
     let mut response = ResponseMeter {
         observation: &mut observation,
         timeout: snap.core.request_timeout,
+        start: Instant::now(),
+        max_body: snap.core.max_body_bytes,
+        trusted: remote_ip
+            .parse()
+            .is_ok_and(|ip| snap.core.trusted_proxies.contains(ip)),
+        upload: false,
     };
     let outcome = exchange(sh, req, remote_ip, up, &host, down, &mut response).await;
-    if outcome.is_err() && !observation.finished() {
-        host.mark_failure();
-        host.errors.fetch_add(1, Relaxed);
-        let code = if outcome
-            .as_ref()
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
-        {
-            504
-        } else {
-            502
+    if let Err(e) = &outcome {
+        if response.observation.finished() {
+            return outcome;
+        }
+        let code = match (response.upload, e.kind()) {
+            (true, std::io::ErrorKind::FileTooLarge) => 413,
+            (true, std::io::ErrorKind::TimedOut) => 408,
+            (true, _) => 400,
+            (false, std::io::ErrorKind::TimedOut) => 504,
+            _ => 502,
         };
+        if code >= 500 {
+            host.mark_failure();
+            host.errors.fetch_add(1, Relaxed);
+        }
         observation.finish(code, true);
-        write_error(down, code, "upstream error").await?;
+        write_error(
+            down,
+            code,
+            if code < 500 {
+                "invalid upload"
+            } else {
+                "upstream error"
+            },
+        )
+        .await?;
         return Ok(false);
     }
     outcome
@@ -663,6 +695,26 @@ async fn forward_once(
 struct ResponseMeter<'a, 'b> {
     observation: &'a mut fairway::stats::Observation<'b>,
     timeout: Option<std::time::Duration>,
+    max_body: u64,
+    start: Instant,
+    trusted: bool,
+    upload: bool,
+}
+impl ResponseMeter<'_, '_> {
+    fn remaining(&self) -> Option<std::time::Duration> {
+        self.timeout.map(|t| t.saturating_sub(self.start.elapsed()))
+    }
+}
+async fn bounded<T>(
+    timeout: Option<std::time::Duration>,
+    fut: impl std::future::Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    match timeout {
+        Some(t) => monoio::time::timeout(t, fut)
+            .await
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?,
+        None => fut.await,
+    }
 }
 
 async fn exchange(
@@ -690,16 +742,25 @@ async fn exchange(
         .iter()
         .find(|(n, _)| n == b"x-forwarded-for")
         .map(|(_, v)| String::from_utf8_lossy(v).into_owned());
-    let xff = match xff_in {
+    let xff = match xff_in.filter(|_| meter.trusted) {
         Some(prev) => format!("{prev}, {remote_ip}"),
         None => remote_ip.to_string(),
     };
     let head = build_upstream_head(req, host.authority.as_str(), &xff);
 
-    let tls = sh.client_tls(up.idx);
-    let mut uc = match sh.take_idle(host.addr) {
+    let tls = up
+        .tls
+        .as_ref()
+        .map(|connector| Arc::new(MonoConnector::from(connector.config().clone())));
+    let connect = |timeout| {
+        bounded(
+            timeout,
+            connect_up(host.addr, tls.as_ref(), host.authority.host()),
+        )
+    };
+    let mut uc = match sh.take_idle(host) {
         Some(s) => Conn::from_pool(s),
-        None => connect_up(host.addr, tls.as_ref(), host.authority.host()).await?,
+        None => connect(meter.remaining()).await?,
     };
 
     let mut attempt = 0usize;
@@ -708,8 +769,8 @@ async fn exchange(
         match run_exchange(meter, req, &head, host, down, &mut uc).await {
             Ok((keep_down, reuse_up)) => {
                 if reuse_up {
-                    let Conn { s, buf: _ } = uc; // destructure moves stream out
-                    sh.put_idle(host.addr, s);
+                    let Conn { s, .. } = uc; // destructure moves stream out
+                    sh.put_idle(host, s);
                 }
                 return Ok(keep_down);
             }
@@ -722,13 +783,34 @@ async fn exchange(
                     && idempotent
                     && attempt < attempts
                 {
-                    uc = connect_up(host.addr, tls.as_ref(), host.authority.host()).await?;
+                    uc = connect(meter.remaining()).await?;
                     continue;
                 }
                 return Err(e);
             }
         }
     }
+}
+
+/// Refuse ambiguous lengths before forwarding any upstream response headers.
+fn validate_framing(headers: &[httparse::Header<'_>]) -> std::io::Result<()> {
+    let mut framed = false;
+    for h in headers {
+        let v = h.value.trim_ascii();
+        let valid = if h.name.eq_ignore_ascii_case("content-length") {
+            v.iter().all(u8::is_ascii_digit)
+                && std::str::from_utf8(v).is_ok_and(|s| s.parse::<u64>().is_ok())
+        } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
+            v.eq_ignore_ascii_case(b"chunked")
+        } else {
+            continue;
+        };
+        if framed || !valid {
+            return Err(io_err("invalid response framing"));
+        }
+        framed = true;
+    }
+    Ok(())
 }
 
 /// Returns (downstream_keep_alive, upstream_reusable).
@@ -741,13 +823,15 @@ async fn run_exchange(
     uc: &mut Conn<CliIo>,
 ) -> std::io::Result<(bool, bool)> {
     // --- request side ---
-    send(&mut uc.s, head.to_vec()).await?;
+    bounded(meter.remaining(), send(&mut uc.s, head.to_vec())).await?;
+    meter.upload = true;
     if let Some(clen) = req.content_length {
-        relay_exact(down, uc, clen).await?;
+        bounded(meter.remaining(), relay_exact(down, uc, clen)).await?;
     } else if req.chunked {
-        relay_chunked(down, uc).await?;
+        bounded(meter.remaining(), relay_chunked(down, uc, meter.max_body)).await?;
     }
 
+    meter.upload = false;
     // --- response head ---
     enum Parsed {
         Partial,
@@ -759,7 +843,6 @@ async fn run_exchange(
             switching: bool,
         },
     }
-    let start = Instant::now();
     let (mut out, body, resp_close, switching) = loop {
         let action = {
             let mut hdrs = [httparse::EMPTY_HEADER; 128];
@@ -776,6 +859,10 @@ async fn run_exchange(
                         uc.buf.drain(..head_len);
                         continue;
                     }
+                    if head_len > MAX_HEAD || (code == 101 && !req.upgrade) {
+                        return Err(io_err("invalid upstream response head"));
+                    }
+                    validate_framing(resp.headers)?;
                     host.note_status(code);
                     meter.observation.finish(code, false);
                     let reason = resp.reason.unwrap_or("").as_bytes().to_vec();
@@ -858,8 +945,8 @@ async fn run_exchange(
                 if uc.buf.len() > MAX_HEAD {
                     return Err(io_err("response head too large"));
                 }
-                let r = match meter.timeout {
-                    Some(d) => monoio::time::timeout(d.saturating_sub(start.elapsed()), fill(uc))
+                let r = match meter.remaining() {
+                    Some(d) => monoio::time::timeout(d, fill(uc))
                         .await
                         .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??,
                     None => fill(uc).await?,
@@ -890,6 +977,7 @@ async fn run_exchange(
         return Ok((false, false));
     }
 
+    uc.idle = meter.timeout;
     let force_close = matches!(body, Body::TillEof) || resp_close;
     let keep_down = req.client_keep && !force_close;
     out.extend_from_slice(if keep_down {
@@ -903,7 +991,7 @@ async fn run_exchange(
     match body {
         Body::None => {}
         Body::Len(l) => relay_exact(uc, down, l).await?,
-        Body::Chunked => relay_chunked(uc, down).await?,
+        Body::Chunked => relay_chunked(uc, down, u64::MAX).await?,
         Body::TillEof => loop {
             if !uc.buf.is_empty() {
                 send(&mut down.s, std::mem::take(&mut uc.buf)).await?;
@@ -981,7 +1069,7 @@ pub async fn accept_loop(listener: monoio::net::TcpListener, shared: Rc<Shared>)
         let accepted = monoio::select! {
             r = listener.accept() => match r {
                 Ok(x) => x,
-                Err(_) => continue,
+                Err(_) => {monoio::time::sleep(std::time::Duration::from_millis(50)).await;continue;},
             },
             _ = &mut shutdown => break,
         };
@@ -999,7 +1087,12 @@ pub async fn accept_loop(listener: monoio::net::TcpListener, shared: Rc<Shared>)
                 match server {
                     Some(sc) => {
                         let acceptor = MonoAcceptor::from(sc);
-                        match acceptor.accept(s).await {
+                        let deadline = sh.snap.load().core.header_read_timeout;
+                        let Ok(result) = monoio::time::timeout(deadline, acceptor.accept(s)).await
+                        else {
+                            return;
+                        };
+                        match result {
                             Ok(t)
                                 if t.alpn_protocol().as_deref()
                                     == Some(fairway::tlsfront::ACME_ALPN) =>

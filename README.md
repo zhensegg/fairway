@@ -26,11 +26,11 @@ git clone https://github.com/zhensegg/fairway.git
 cd fairway
 docker compose up -d --build
 curl http://127.0.0.1:8080/api/x
-curl http://127.0.0.1:9999/metrics
+docker compose exec fairway curl -fsS http://127.0.0.1:9999/metrics
 ```
 
-Compose starts two example backends and publishes the admin port on host
-loopback. Keep the demo on a trusted network. The admin API controls reloads.
+Compose starts two example backends. Admin stays on container loopback.
+Review [security and migration notes](docs/SECURITY.md) before upgrading.
 
 ## Build from source
 

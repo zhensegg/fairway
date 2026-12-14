@@ -66,6 +66,9 @@ impl Store {
                     std::thread::available_parallelism().map_or(4, usize::from)
                 }
             });
+            if !(1..=1024).contains(&workers) {
+                return Err("workers must be between 1 and 1024".into());
+            }
             let tls = cfg.acme.as_ref().map(crate::acme::frontend).transpose()?;
             let extra = usize::from(supports_h3 && cfg.listeners.http.http3);
             let snapshot = build_snapshot(&cfg, workers, extra, tls)?;

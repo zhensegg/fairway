@@ -23,7 +23,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     };
 
-    rustls::crypto::ring::default_provider()
+    fairway::tlsfront::provider()
         .install_default()
         .map_err(|e| format!("crypto provider: {e:?}"))?;
 

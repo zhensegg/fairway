@@ -198,3 +198,42 @@ fn version_and_argument_handling() {
             .success());
     }
 }
+
+#[test]
+fn admin_access_policy_and_limits() {
+    for addr in ["0.0.0.0:9999", "[::]:9999", "192.0.2.1:9999"] {
+        let public = CONFIG.replace("127.0.0.1:9999", addr);
+        rejects(&public, "admin.token");
+        let weak = public.replace("[admin]", "[admin]\ntoken='private-test-value'");
+        rejects(&weak, "admin.token");
+        assert!(!String::from_utf8_lossy(&check(&weak).stderr).contains("private-test-value"));
+        assert!(
+            check(&public.replace("[admin]", &format!("[admin]\ntoken='{}'", "a".repeat(48))))
+                .status
+                .success()
+        );
+    }
+    assert!(check(&CONFIG.replace("127.0.0.1:9999", "[::1]:9999"))
+        .status
+        .success());
+    for bad in [
+        "workers=999999",
+        "request_timeout_ms=0",
+        "max_conns=0",
+        "header_read_timeout_ms=0",
+        "passive_cooldown_secs=9223372036854775807",
+    ] {
+        rejects(&format!("{CONFIG}\n[global]\n{bad}"), "invalid global");
+    }
+    rejects(
+        &format!("{CONFIG}\n[tunnel]\nenabled=true\ntoken=''"),
+        "private token",
+    );
+    assert_eq!(
+        fairway::config::Config::parse(&format!("{CONFIG}\n[global]\nworkers=1"))
+            .unwrap()
+            .global
+            .request_timeout_ms,
+        Some(30000)
+    );
+}

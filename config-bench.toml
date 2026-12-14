@@ -5,7 +5,7 @@ addr = "0.0.0.0:8080"
 http2_only = false
 
 [admin]
-addr = "0.0.0.0:9999"
+addr = "127.0.0.1:9999"
 
 [global]
 workers = 0

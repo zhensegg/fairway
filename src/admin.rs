@@ -109,7 +109,7 @@ pub async fn run_admin(
             _ = shutdown.changed() => break,
             s = tcp.accept() => match s {
                 Ok((s, _)) => s,
-                Err(_) => continue,
+                Err(_) => {tokio::time::sleep(std::time::Duration::from_millis(50)).await;continue;}
             },
         };
         let _ = stream.set_nodelay(true);
@@ -163,6 +163,7 @@ fn unauthorized() -> Response<DynBody> {
 
 fn ok(body: Vec<u8>, ctype: &str) -> Response<DynBody> {
     Response::builder()
+        .header("cache-control", "no-store")
         .status(StatusCode::OK)
         .header("content-type", ctype)
         .body(
@@ -176,7 +177,7 @@ fn ok(body: Vec<u8>, ctype: &str) -> Response<DynBody> {
 async fn admin_handle(ctx: AdminCtx, req: Request<Incoming>) -> Response<DynBody> {
     let path = req.uri().path().to_string();
 
-    if path == "/healthz" {
+    if path == "/healthz" && req.method() == Method::GET {
         return ok(b"ok\n".to_vec(), "text/plain");
     }
 
@@ -190,6 +191,12 @@ async fn admin_handle(ctx: AdminCtx, req: Request<Incoming>) -> Response<DynBody
         return crate::management::handle(ctx.control, ctx.snap, req).await;
     }
 
+    if req.headers().contains_key("origin")
+        || req.headers().contains_key("sec-fetch-site")
+        || req.uri().query().is_some()
+    {
+        return unauthorized();
+    }
     match (req.method(), path.as_str()) {
         (&Method::GET, "/stats") => {
             let s =
@@ -216,7 +223,11 @@ async fn admin_handle(ctx: AdminCtx, req: Request<Incoming>) -> Response<DynBody
                 )
                 .unwrap(),
         },
-        _ => ok(b"not found\n".to_vec(), "text/plain"),
+        _ => {
+            let mut r = ok(b"not found\n".to_vec(), "text/plain");
+            *r.status_mut() = StatusCode::NOT_FOUND;
+            r
+        }
     }
 }
 

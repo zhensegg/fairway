@@ -123,7 +123,6 @@ pub struct Upstream {
     pub tls: Option<Arc<tokio_rustls::TlsConnector>>,
     /// Mirror of the config flags for non-tokio runtimes (uring).
     pub tls_enabled: bool,
-    pub ca_cert_path: Option<String>,
 }
 
 const PICK_CAP: usize = 64;

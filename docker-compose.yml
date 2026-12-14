@@ -14,7 +14,6 @@ services:
       - state:/var/lib/fairway
     ports:
       - "8080:8080"
-      - "127.0.0.1:9999:9999"
     depends_on:
       - upstream1
       - upstream2

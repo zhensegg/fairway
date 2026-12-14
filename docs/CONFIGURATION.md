@@ -45,11 +45,24 @@ idle_timeout_secs = 60
 ```toml
 [admin]
 addr  = "127.0.0.1:9999"
-token = ""                  # Bearer token for /stats /metrics /reload; empty = open
+token = ""                  # Bearer token for /stats /metrics /reload; empty only on standalone loopback
 ```
 
 Endpoints: `GET /stats`, `GET /upstreams`, `GET /metrics` (Prometheus),
 `POST /reload`, `GET /healthz` (no auth).
+
+Use a numeric address and a nonzero port. An empty token is permitted only
+on a standalone loopback address. Any configured admin token, and the token
+for an enabled CONNECT tunnel, must be 32 to 256 visible ASCII bytes without
+spaces. Use independent random values, for example generated locally by
+`openssl rand -hex 32`. Keep configuration and backups private. Managed
+mode always requires both a loopback listener and a token.
+
+The admin listener is plain HTTP. Keep it on loopback. Use a protected
+tunnel or a TLS gateway for remote administration. A token alone does not
+encrypt traffic. A standalone token change takes effect on successful
+reload. Update any local monitoring clients at the same time. For more
+details see [security and upgrades](SECURITY.md).
 
 ## global
 
@@ -68,6 +81,25 @@ log_format             = "text"   # or "json"
 request_id             = true     # generate/propagate x-request-id
 trusted_proxies        = ["10.0.0.0/8"]  # IPv4 CIDRs; XFF from these is trusted
 ```
+
+The body limit counts decoded HTTP data bytes before forwarding, including
+uploads without Content-Length. Larger uploads receive 413. A streaming
+backend may already have received earlier frames. Commit writes only after
+the full request finishes. A timeout during upload can return 408. An
+upstream timeout before response headers can return 504. After response
+headers a stalled body can only be terminated, not replaced with a new status.
+
+The request timeout covers connection setup, upload, retries and waiting
+for response headers together. It also limits idle waits for subsequent
+upstream response data. Set it above your longest expected pause, including
+SSE heartbeat intervals. Explicit `"null"` disables this deadline in standalone
+mode. The header timeout covers TLS negotiation and initial HTTP dispatch
+separately. Upgraded tunnels have separate lifetimes.
+
+Allowed ranges include 100 to 300000 ms for header reads, 1 to 86400000 ms
+for request timeouts, 0 to 86400 s for passive cooldown and 0 to 1024
+workers. max_conns must be positive. Unknown admin and global keys fail
+validation. Use `fairway check` before deployment.
 
 ## acme
 
@@ -150,7 +182,7 @@ Authenticated CONNECT ingress on regular listeners.
 ```toml
 [tunnel]
 enabled = true
-token   = "long-random-string"
+token   = "<generate locally>"  # Replace with 32+ random ASCII characters before enabling.
 ```
 
 Clients: `curl -x http://fairway:8080 --proxy-header "Proxy-Authorization: Bearer <token>" https://target/`

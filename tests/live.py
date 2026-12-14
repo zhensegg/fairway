@@ -2,6 +2,8 @@
 import concurrent.futures
 import http.client
 import os
+import json
+import secrets
 from pathlib import Path
 import signal
 import socket
@@ -15,8 +17,49 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 BIN = Path(os.environ.get("FAIRWAY_BIN", "target/debug/fairway")).resolve()
 
 
+
 class Backend(BaseHTTPRequestHandler):
+    def do_POST(self):
+        try:
+            self.connection.settimeout(3)
+            body = bytearray()
+            if self.headers.get("Transfer-Encoding") == "chunked":
+                while True:
+                    line = self.rfile.readline()
+                    if not line:
+                        return
+                    n = int(line, 16)
+                    body.extend(self.rfile.read(n))
+                    if self.rfile.read(2) != b"\r\n":
+                        return
+                    if not n:
+                        break
+            else:
+                n = int(self.headers["Content-Length"])
+                body.extend(self.rfile.read(n))
+                if len(body) != n:
+                    return
+            self.server.received.append(bytes(body))
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:
+            pass
+
     def do_GET(self):
+        if self.path == "/stalled":
+            self.send_response(200)
+            self.send_header("Content-Length", "4")
+            self.end_headers()
+            self.wfile.write(b"x")
+            self.server.resume.wait(3)
+            return
+        if self.path == "/pause":
+            self.server.started.set()
+            self.server.resume.wait(3)
+        if self.path == "/headers":
+            self.server.seen = {k.lower():v for k,v in self.headers.items()}
         data = (self.server.label + self.path).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
@@ -33,6 +76,7 @@ class Backend(BaseHTTPRequestHandler):
 def app(label):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Backend)
     server.label = label
+    server.received = []
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
     return server
 
@@ -139,6 +183,133 @@ upstream="b"
 
     def reload(self):
         return request(self.admin, "/reload", method="POST")[0]
+
+    def test_admin_policy_and_rotation(self):
+        key = secrets.token_urlsafe(48)
+        cfg = self.first.replace("[admin]", f'[admin]\ntoken="{key}"')
+        self.conf.write_text(cfg)
+        self.start()
+
+        def admin(path, *tokens, origin=False):
+            conn = http.client.HTTPConnection("127.0.0.1", self.admin, timeout=3)
+            conn.putrequest("POST" if path == "/reload" else "GET", path)
+            for token in tokens:
+                conn.putheader("Authorization", "Bearer " + token)
+            if origin:
+                conn.putheader("Origin", "https://example.test")
+            conn.endheaders()
+            resp = conn.getresponse()
+            self.assertNotIn(key.encode(), resp.read())
+            conn.close()
+            return resp.status
+
+        for path in ["/stats", "/metrics", "/upstreams", "/reload"]:
+            self.assertEqual(admin(path), 401)
+            self.assertEqual(admin(path, key, key), 401)
+            self.assertEqual(admin(path, key, origin=True), 401)
+            self.assertEqual(admin(path, key), 200)
+        self.assertEqual(admin("/stats?token=" + key), 401)
+        self.conf.write_text(cfg.replace(key, "short"))
+        self.assertEqual(admin("/reload", key), 500)
+        self.assertEqual(admin("/stats", key), 200)
+        rotated = secrets.token_urlsafe(48)
+        self.conf.write_text(cfg.replace(key, rotated))
+        self.assertEqual(admin("/reload", key), 200)
+        self.assertEqual(admin("/stats", key), 401)
+        self.assertEqual(admin("/stats", rotated), 200)
+
+    def test_upload_budget(self):
+        self.conf.write_text(self.sites.replace("[global]", "[global]\nmax_body_bytes=16\nrequest_timeout_ms=500"))
+        self.start()
+
+        def upload(body):
+            conn = http.client.HTTPConnection("127.0.0.1", self.http, timeout=3)
+            try:
+                conn.request("POST", "/", body, headers={"Host": "a.test"}, encode_chunked=not isinstance(body,bytes))
+                resp = conn.getresponse()
+                return resp.status, resp.read()
+            finally:
+                conn.close()
+
+        for body in [b"x"*16, [b"x"*10,b"x"*6]]:
+            self.assertEqual(upload(body), (200,b"x"*16))
+        for body in [b"x"*17, [b"x"*10,b"x"*7], [b"x"*17]]:
+            self.assertEqual(upload(body)[0],413)
+        self.assertEqual(self.a.received,[b"x"*16]*2)
+        with socket.create_connection(("127.0.0.1",self.http),timeout=3) as sock:
+            sock.sendall(b"POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 8\r\n\r\nx")
+            self.assertIn(b"408",sock.recv(512))
+        self.assertEqual(request(self.http),(200,"A/"))
+        stats=json.loads(request(self.admin,"/stats")[1])
+        self.assertEqual(stats["in_flight"],0)
+        self.assertEqual(stats["errors_total"],0)
+
+    def test_invalid_length_does_not_reach_app(self):
+        self.conf.write_text(self.sites)
+        self.start()
+        for value in ("invalid", "-1", "18446744073709551616"):
+            conn = http.client.HTTPConnection("127.0.0.1", self.http, timeout=3)
+            try:
+                conn.request("POST", "/", headers={"Host": "a.test", "Content-Length": value})
+                self.assertEqual(conn.getresponse().status, 400)
+            finally:
+                conn.close()
+        self.assertEqual(self.a.received, [])
+        self.assertEqual(request(self.http), (200, "A/"))
+
+    def test_stalled_response_and_headers(self):
+        self.a.resume = threading.Event()
+        self.conf.write_text(self.sites.replace("[global]", "[global]\nheader_read_timeout_ms=300\nrequest_timeout_ms=350"))
+        self.start()
+        with socket.create_connection(("127.0.0.1", self.http),timeout=2) as idle:
+            self.assertEqual(idle.recv(1), b"")
+        conn=http.client.HTTPConnection("127.0.0.1",self.http,timeout=2)
+        try:
+            conn.request("GET","/stalled",headers={"Host":"a.test"})
+            resp=conn.getresponse()
+            self.assertEqual(resp.status,200)
+            with self.assertRaises(http.client.IncompleteRead):
+                resp.read()
+        finally:
+            self.a.resume.set()
+            conn.close()
+        self.assertEqual(request(self.http),(200,"A/"))
+
+    def test_isolated_workers_and_headers(self):
+        self.a.started = threading.Event()
+        self.a.resume = threading.Event()
+        self.conf.write_text(self.sites.replace("workers = 2","workers = 1"))
+        self.start()
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            slow=pool.submit(request,self.http,"/pause")
+            try:
+                self.assertTrue(self.a.started.wait(2))
+                fast=pool.submit(request,self.http,"/","b.test")
+                self.assertEqual(fast.result(timeout=1),(200,"B/"))
+            finally:
+                self.a.resume.set()
+            self.assertEqual(slow.result()[0],200)
+        conn=http.client.HTTPConnection("127.0.0.1",self.http,timeout=3)
+        conn.request("GET","/headers",headers={"Host":"a.test","Connection":"X-Local","X-Local":"private",
+                     "X-Forwarded-For":"192.0.2.1","X-Real-IP":"192.0.2.1","Forwarded":"for=192.0.2.1",
+                     "Proxy-Authorization":"private"})
+        self.assertEqual(conn.getresponse().status,200)
+        conn.close()
+        self.assertEqual(self.a.seen["x-forwarded-for"],"127.0.0.1")
+        for key in ["forwarded","x-real-ip","x-local","proxy-authorization"]:
+            self.assertNotIn(key,self.a.seen)
+
+    @unittest.skipIf(BIN.name.endswith("-uring"),"HTTP/2 requires the default engine")
+    def test_h2_upload(self):
+        cert, config=self.tls_config()
+        self.conf.write_text(config.replace("[global]", "[global]\nmax_body_bytes=16"))
+        self.start()
+        for size,status in [(16,200),(17,413)]:
+            output=subprocess.check_output(["curl","-sS","--http2","--max-time","4","--noproxy","*","--cacert",cert,
+                "--resolve",f"a.test:{self.http}:127.0.0.1","-H","Content-Length:","--data-binary","@-",
+                "-w","|%{http_code}|%{http_version}",f"https://a.test:{self.http}/"],input=b"x"*size)
+            self.assertTrue(output.endswith(f"|{status}|2".encode()),output)
+        self.assertEqual(self.a.received,[b"x"*16])
 
     def test_sites_and_prefixes(self):
         self.conf.write_text(self.sites)

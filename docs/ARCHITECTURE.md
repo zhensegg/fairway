@@ -49,16 +49,20 @@ client ──▶ accept loop (SO_REUSEPORT, one per worker)
                     └─▶ router (longest prefix, zero alloc)
                            └─▶ LB pick (RR cursor / power-of-two-choices)
                                   └─▶ per-worker connection pool
-                                         ├─ h1: keep-alive deque, ready()-gated
+                                         ├─ h1: keep-alive deque, is_ready()-gated
                                          └─ h2: one multiplexed stream per host
 ```
 
 * **Router** — prefixes sorted by length; returns an `Arc` clone, no strings.
 * **LB** — round-robin via a worker-local cursor; least-conn is approximated by
   *power-of-two-choices* against worker-local activity counters.
-* **Pool** — `HashMap<addr, VecDeque<Idle>>`. A returned connection becomes
-  reusable as soon as its response body drains (`ready()` gate); dead sockets
-  are evicted lazily and retried once on a fresh connection.
+* **Pool** — each snapshot owns a lazy pool per worker and configured
+  target. A short lock protects checkout and return. No lock spans network
+  I/O. Only ready HTTP/1 senders are reused. Switching a configuration
+  retires old pools, including pooled connections with previous TLS settings.
+* **Uploads** — HTTP/1, HTTP/2 and HTTP/3 stream through a shared byte
+  budget. The experimental io_uring engine enforces the limit in its
+  HTTP/1 relay. An upload with a body is never retried.
 * **Retries & breaker** — idempotent bodyless requests retry up to
   `upstream.retries`; hosts are ejected into passive cooldown after
   `breaker_5xx` consecutive 5xx.
@@ -73,11 +77,11 @@ histograms per shard, merged into p50/p90/p99 and Prometheus buckets.
 
 Config → new immutable `Snapshot { core, registry }` swapped through
 `arc_swap::ArcSwap`. Workers load the snapshot once per request; listeners,
-threads and pools are untouched. SIGHUP or `POST /reload` on the admin listener.
+threads remain active. Each new snapshot starts with empty pools. SIGHUP or `POST /reload` on the admin listener.
 
 ## Hot upgrade
 
-The optional Unix `takeover` feature passes listening descriptors over
+The Docker and installer builds omit takeover. The optional Unix `takeover` feature passes listening descriptors over
 `/tmp/fairway-takeover-<port>` to a process started with
 `FAIRWAY_TAKEOVER_SOCK=<path>`. This is experimental. The parent signals
 handoff before confirming child readiness. In-flight connections may drop.
@@ -89,6 +93,5 @@ parent drains or the last-good file changes.
 
 Same sharding model, but the data path is a hand-written HTTP/1.1 codec
 (httparse) over [monoio]. Connection buffers are reused `Vec`s driven by
-io_uring read/write completion; the upstream pool keeps plain sockets plus one
-multiplexed h2 connection when configured. Admin, metrics and health checks
+io_uring read/write completion; the upstream pool keeps HTTP/1 sockets per target. Admin, metrics and health checks
 stay on tokio in a background thread — they are off the hot path.

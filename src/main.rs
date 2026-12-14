@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use tokio::net::TcpListener;
-use tokio::sync::{watch, Mutex as AsyncMutex};
+use tokio::sync::watch;
 
 use fairway::admin::AdminCtx;
 use fairway::config_store::{Boot, Store};
@@ -56,7 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     };
 
-    rustls::crypto::ring::default_provider()
+    fairway::tlsfront::provider()
         .install_default()
         .map_err(|e| format!("crypto provider: {e:?}"))?;
 
@@ -127,6 +127,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             l
         }
     };
+    if admin_listener.local_addr()? != cfg.admin.addr.parse::<std::net::SocketAddr>()? {
+        return Err("inherited admin address does not match configuration".into());
+    }
     #[cfg(all(unix, feature = "takeover"))]
     takeover_send_fds.push(admin_listener.as_raw_fd());
     fd_cursor += 1;
@@ -245,10 +248,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = Arc::new(WorkerCtx {
             snap: snap_shared.clone(),
             shard_idx: i,
-            pool: AsyncMutex::new(fairway::pool::Pool::new(
-                cfg.global.pool_max_idle,
-                Duration::from_secs(cfg.global.pool_idle_timeout_secs),
-            )),
+            max_idle: cfg.global.pool_max_idle,
+            idle_timeout: Duration::from_secs(cfg.global.pool_idle_timeout_secs),
         });
         let shutdown = shutdown_tx.subscribe();
         #[cfg(feature = "pin_workers")]
@@ -282,10 +283,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let ctx = Arc::new(WorkerCtx {
                 snap,
                 shard_idx: workers,
-                pool: AsyncMutex::new(fairway::pool::Pool::new(
-                    cfg.global.pool_max_idle,
-                    Duration::from_secs(cfg.global.pool_idle_timeout_secs),
-                )),
+                max_idle: cfg.global.pool_max_idle,
+                idle_timeout: Duration::from_secs(cfg.global.pool_idle_timeout_secs),
             });
             if let Err(e) = rt.block_on(async move {
                 fairway::http3::run_on(socket, ctx.snap.clone(), ctx, shutdown).await
