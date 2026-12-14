@@ -7,5 +7,5 @@ out=${2:-dist}
 mkdir -p "$out"
 cp deploy/install.sh "$out/"
 tar -czf "$out/fairway-linux-x86_64.tar.gz" -C "$(dirname "$(realpath "$binary")")" fairway \
-    -C "$(pwd)/deploy" agent.py bootstrap.py fairway-agent.service fairway-managed.service
+    -C "$(pwd)/deploy" agent.py bootstrap.py fairwayctl fairway-release.service fairway-agent.service fairway-managed.service
 (cd "$out" && sha256sum install.sh fairway-linux-x86_64.tar.gz > SHA256SUMS)

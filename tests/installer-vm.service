@@ -1,0 +1,16 @@
+[Unit]
+Description=Isolated Fairway lifecycle checks
+ConditionKernelCommandLine=fairway.vm=1
+After=multi-user.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/test
+ExecStart=/bin/bash /test/installer-guest.sh
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/ttyS0
+TimeoutStartSec=10min
+
+[Install]
+WantedBy=graphical.target

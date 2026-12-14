@@ -1,0 +1,14 @@
+[Unit]
+Description=Select the last committed Fairway release for this boot
+Before=fairway.service fairway-agent.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/fairwayctl boot
+RemainAfterExit=yes
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/run

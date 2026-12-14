@@ -62,7 +62,7 @@ provenance if the panel itself is compromised.
    seconds and can be consumed only once. Cancel an unused ticket with
    `DELETE /v1/tokens/{id}` using its returned digest.
 3. On a fresh x86-64 Linux systemd host with sudo, curl, Python 3.10+,
-   CA roots, tar and sha256sum, run the generated command. Enter an ACME
+   CA roots, tar, sha256sum, flock and runuser, run the generated command. Enter an ACME
    contact email, allowed apps such as `web:3000:/health api:4000:/ready`,
    then paste the ticket at the hidden prompt. No ticket in the URL or
    shell history. Keep TCP 443 free and reachable. Admin uses loopback 9999.
@@ -79,6 +79,12 @@ host at the VPS. Each approved app has one local HTTP health path returning
 2xx to a loopback request. Grant only apps meant to be exposed. A group
 of load-balanced apps must share a health path. No IPs, ports, filesystem
 paths, host commands or private TLS keys are accepted in remote plans.
+
+## Manage an installed server
+
+Use the [installation and recovery guide](INSTALLATION.md) for updates,
+release rollback, uninstall, offline restore and permanent deletion.
+Run these commands locally over a trusted administrator session.
 
 ## Implement the screens
 
@@ -156,12 +162,12 @@ restart. Remove app references from the active plan before retiring an app.
 Managed mode disables file reloads. Ordinary standalone mode requires no
 Cloud service or agent.
 
-The installer creates two services under distinct users. To disconnect
+The proxy and agent run under distinct users. A one-shot boot unit selects the committed release. To disconnect
 locally, use `sudo systemctl disable --now fairway-agent`. Revoke the node in
 Cloud as well. This does not undo a change already delivered. To re-enroll,
 stop the agent, revoke the old identity, archive its identity and pending
 receipt privately outside the agent directory, then run
-`sudo -u fairway-agent python3 -I /usr/local/lib/fairway/agent.py enroll https://cloud.example.com`
+`sudo -u fairway-agent python3 -I /run/fairway-active/agent.py enroll https://cloud.example.com`
 with a new ticket and re-enable the service. Only reassign a machine after
 reviewing its existing applications, certificates and history.
 
@@ -211,6 +217,5 @@ notice before retiring v1.
 
 Run `python3 tests/management.py` after a debug build on Linux. The Pebble
 suite also verifies managed TLS activation, restart and removal. The
-isolated installer test verifies artifacts, account separation, first sync
-and systemd unit syntax. A test shim starts processes in the container.
-Test boot and restart on a disposable systemd VM before a public rollout.
+[VM test](INSTALLATION.md#verification) exercises systemd across a real
+reboot and runs the full installation and removal lifecycle.

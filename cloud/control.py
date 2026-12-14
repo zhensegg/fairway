@@ -91,7 +91,7 @@ def release(origin, folder):
     # The panel returns the command and one-time code separately. No shell interpolation of user input.
     return (
         "(set -eu; f=$(mktemp); trap 'rm -f -- \"$f\"' EXIT; "
-        f"curl -fsS --proto '=https' {origin}/dist/install.sh -o \"$f\"; "
+        f"curl -q -fsS --max-time 60 --max-filesize 1048576 --proto '=https' {origin}/dist/install.sh -o \"$f\"; "
         f'echo "{sums["install.sh"]}  $f" | sha256sum -c -; '
         f'sudo sh "$f" {origin} {sums[BUNDLE]})'
     )

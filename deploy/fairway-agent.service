@@ -1,12 +1,15 @@
 [Unit]
 Description=Zhensegg Fairway outbound Cloud agent
-After=network-online.target fairway.service
+Requires=fairway-release.service
+After=fairway-release.service network-online.target fairway.service
 Wants=network-online.target
 
 [Service]
+Type=exec
+TimeoutStopSec=45
 User=fairway-agent
 Group=fairway-agent
-ExecStart=/usr/bin/python3 -I -B /usr/local/lib/fairway/agent.py run
+ExecStart=/usr/bin/python3 -I -B /run/fairway-active/agent.py run
 StateDirectory=fairway-agent
 StateDirectoryMode=0700
 CapabilityBoundingSet=

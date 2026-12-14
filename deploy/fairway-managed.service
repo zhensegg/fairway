@@ -1,12 +1,15 @@
 [Unit]
 Description=Zhensegg Fairway managed HTTPS proxy
-After=network-online.target
+Requires=fairway-release.service
+After=fairway-release.service network-online.target
 Wants=network-online.target
 
 [Service]
+Type=exec
+TimeoutStopSec=45
 User=fairway
 Group=fairway
-ExecStart=/usr/local/lib/fairway/fairway /etc/fairway/config.toml
+ExecStart=/run/fairway-active/fairway /etc/fairway/config.toml
 StateDirectory=fairway
 StateDirectoryMode=0700
 Environment=FAIRWAY_STATE_DIR=/var/lib/fairway

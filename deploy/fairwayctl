@@ -1,0 +1,713 @@
+#!/usr/bin/python3 -I
+"""Local-only release manager. Cloud credentials never grant host administration."""
+
+import argparse
+import fcntl
+import grp
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+ROOT = Path("/usr/local/lib/fairway")
+BACKUP = ROOT.with_name("fairway.removed")
+CTL = Path("/usr/local/sbin/fairwayctl")
+ACTIVE = Path("/run/fairway-active")
+CONFIG = Path("/etc/fairway")
+UNITS = Path("/etc/systemd/system")
+USERS = ("fairway", "fairway-agent")
+SERVICES = ("fairway.service", "fairway-agent.service")
+BOOT = "fairway-release.service"
+FILES = {SERVICES[0]: "fairway-managed.service", SERVICES[1]: SERVICES[1], BOOT: BOOT}
+PAYLOAD = {"fairway": 0o755, "agent.py": 0o644}
+MEMBERS = {*PAYLOAD, *FILES.values(), "bootstrap.py", "fairwayctl"}
+LIMIT = 64 * 1024 * 1024
+DIGEST = re.compile("[0-9a-f]{64}")
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def run(*args, check=True, timeout=90, **kwargs):
+    return subprocess.run(args, check=check, timeout=timeout, text=True, **kwargs)
+
+
+def system(*args, check=True):
+    return run("systemctl", *args, check=check)
+
+
+def active(unit):
+    return system("is-active", "--quiet", unit, check=False).returncode == 0
+
+
+def home(user):
+    return Path("/var/lib") / user
+
+
+def sha(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(131072), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def sync_dir(folder):
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_file(path, source, mode, owner=0, group=0):
+    with path.open("xb") as dest:
+        shutil.copyfileobj(source, dest)
+        dest.flush()
+        os.fchown(dest.fileno(), owner, group)
+        os.fchmod(dest.fileno(), mode)
+        os.fsync(dest.fileno())
+
+
+def copy(src, dest, mode, *ids):
+    with Path(src).open("rb") as stream:
+        write_file(dest, stream, mode, *ids)
+
+
+def save(state):
+    # Both pointers change in one rename. A trial exists only under /run until this point.
+    with tempfile.NamedTemporaryFile(dir=ROOT, mode="w", delete=False) as tmp:
+        try:
+            json.dump(state, tmp)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.replace(tmp.name, ROOT / "state.json")
+            sync_dir(ROOT)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def release(folder, pin):
+    require(DIGEST.fullmatch(pin), "Expected a lowercase SHA-256.")
+    return folder / "releases" / pin
+
+
+def verify(folder, entry):
+    directory = release(folder, entry["pin"])
+    for name in PAYLOAD:
+        path = directory / name
+        require(
+            not path.is_symlink() and sha(path) == entry[name],
+            f"Damaged installed file {name}",
+        )
+    return directory
+
+
+def select(entry):
+    directory = verify(ROOT, entry)
+    temp = ACTIVE.with_suffix(".next")
+    temp.unlink(missing_ok=True)
+    temp.symlink_to(directory)
+    temp.replace(ACTIVE)
+
+
+def unpack(bundle, work, modes):
+    seen = set()
+    with tarfile.open(bundle, "r|gz") as archive:
+        for item in archive:
+            name = item.name
+            require(
+                name in MEMBERS
+                and name not in seen
+                and item.isreg()
+                and not item.sparse
+                and 0 < item.size <= (LIMIT if name == "fairway" else 1048576),
+                "Invalid bundle member.",
+            )
+            seen.add(name)
+            if name in modes:
+                write_file(work / name, archive.extractfile(item), modes[name])
+    require(seen == MEMBERS, "Incomplete or incompatible bundle.")
+
+
+def stage(bundle, pin):
+    # Never extract paths or run a systemd unit or privileged script from an update.
+    require(
+        bundle.is_file() and bundle.stat().st_size <= LIMIT and sha(bundle) == pin,
+        "Bundle checksum or size mismatch.",
+    )
+    directory = release(ROOT, pin)
+    parent = directory.parent
+    with tempfile.TemporaryDirectory(dir=parent) as tmp:
+        work = Path(tmp)
+        unpack(bundle, work, PAYLOAD)
+        entry = dict(pin=pin, **{name: sha(work / name) for name in PAYLOAD})
+        work.chmod(0o755)
+        sync_dir(work)
+        if directory.exists():
+            verify(ROOT, entry)
+        else:
+            work.rename(directory)
+            sync_dir(parent)
+        return entry
+
+
+def discard(entry):
+    if entry:
+        shutil.rmtree(release(ROOT, entry["pin"]))
+
+
+def download(state, pin, source):
+    require(DIGEST.fullmatch(pin), "Expected a lowercase SHA-256.")
+    with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+        path = Path(tmp) / "bundle"
+        if source:
+            require(
+                source.is_file() and source.stat().st_size <= LIMIT,
+                "Expected a regular release archive.",
+            )
+            copy(source, path, 0o600)
+        else:
+            run(
+                "curl",
+                "-q",
+                "-fsS",
+                "--proto",
+                "=https",
+                "--max-time",
+                "180",
+                "--max-filesize",
+                str(LIMIT),
+                "-o",
+                path,
+                state["origin"] + "/dist/fairway-linux-x86_64.tar.gz",
+                timeout=190,
+            )
+        return stage(path, pin)
+
+
+def as_user(user, *args, check=True):
+    return run(
+        "runuser",
+        "-u",
+        user,
+        "--",
+        *args,
+        check=check,
+        cwd="/",
+        timeout=20,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def preflight(entry):
+    directory = verify(ROOT, entry)
+    as_user("fairway", directory / "fairway", "check", CONFIG / "config.toml")
+    as_user(
+        "fairway-agent",
+        "/usr/bin/python3",
+        "-I",
+        "-B",
+        directory / "agent.py",
+        "--help",
+    )
+
+
+# Read the credential only with the agent's privileges. Do not send it to argv or logs.
+PROBE = """
+import hashlib, http.client, json, socket
+from pathlib import Path
+token = Path('/var/lib/fairway-agent/admin.token').read_text().strip()
+conn = http.client.HTTPConnection('127.0.0.1',9999,timeout=3)
+conn.request('GET','/v1/state',headers={'Authorization':'Bearer '+token})
+reply=conn.getresponse()
+if reply.status != 200: raise SystemExit(1)
+state=json.loads(reply.read(4194305))
+with socket.create_connection(('127.0.0.1',443),timeout=2):
+    pass
+fields=[state[k] for k in ('revision','plan','apps','automatic_https')]
+loaded=[host for host, cert in state['certificates'].items() if cert['status'] in ('active','renewing')]
+print(json.dumps([hashlib.sha256(json.dumps(fields,sort_keys=True).encode()).hexdigest(),loaded]))
+"""
+
+
+def ready(expected=None):
+    until = time.monotonic() + 20
+    while time.monotonic() < until:
+        if not active(SERVICES[0]):
+            break
+        result = as_user(
+            "fairway-agent", "/usr/bin/python3", "-I", "-c", PROBE, check=False
+        )
+        if result.returncode == 0:
+            fingerprint, loaded = json.loads(result.stdout)
+            if expected is not None:
+                require(
+                    expected[0] == fingerprint,
+                    "Live routing configuration changed during upgrade.",
+                )
+                require(
+                    expected[1].issubset(loaded),
+                    "Previously loaded HTTPS certificates missing.",
+                )
+            return fingerprint, set(loaded)
+        time.sleep(0.3)
+    raise RuntimeError(
+        "Proxy did not pass authenticated readiness. Inspect journalctl -u fairway."
+    )
+
+
+def start(agent, expected=None):
+    system("reset-failed", *SERVICES, check=False)
+    system("start", SERVICES[0])
+    ready(expected)
+    if agent:
+        system("start", SERVICES[1])
+    targets = SERVICES if agent else SERVICES[:1]
+
+    def pids():
+        return run(
+            "systemctl",
+            "show",
+            "--property=MainPID",
+            "--value",
+            *targets,
+            stdout=subprocess.PIPE,
+        ).stdout.split()
+
+    before = pids()
+    time.sleep(2)
+    require(
+        len(before) == len(targets)
+        and "0" not in before
+        and before == pids()
+        and all(active(s) for s in targets),
+        "Services failed to stay running.",
+    )
+
+
+def change(state, args):
+    old, previous = state["active"], state["previous"]
+    if args.action == "rollback":
+        require(previous, "No earlier release available.")
+        new = previous
+    else:
+        if args.sha256 == old["pin"]:
+            verify(ROOT, old)
+            require(ACTIVE.resolve() == release(ROOT, old["pin"]), "Run recover first.")
+            print("Already installed.")
+            return
+        new = download(state, args.sha256, args.file)
+    fresh = new != previous
+    try:
+        preflight(new)
+        verify(ROOT, old)
+        require(ACTIVE.resolve() == release(ROOT, old["pin"]), "Run recover first.")
+        agent = active(SERVICES[1])
+        try:
+            system("stop", SERVICES[1])
+            expected = ready() if active(SERVICES[0]) else None
+        except BaseException:
+            if agent:
+                system("start", SERVICES[1])
+            raise
+        try:
+            system("stop", SERVICES[0])
+            select(new)
+            start(agent, expected)
+            save(dict(state, active=new, previous=old))
+        except BaseException as error:
+            system("stop", *SERVICES)
+            select(old)
+            try:
+                if json.loads((ROOT / "state.json").read_text()) != state:
+                    save(state)
+            finally:
+                start(agent)
+            raise RuntimeError(
+                f"Switch failed ({error}). Previous release restored."
+            ) from error
+    except BaseException:
+        if (
+            fresh
+            and ACTIVE.resolve() != release(ROOT, new["pin"])
+            and json.loads((ROOT / "state.json").read_text())["active"] != new
+        ):
+            discard(new)
+        raise
+    if fresh:
+        discard(previous)
+    print("Active release", new["pin"])
+
+
+def accounts():
+    result = {}
+    for user in USERS:
+        account = pwd.getpwnam(user)
+        group = grp.getgrnam(user)
+        require(
+            account.pw_uid > 0
+            and account.pw_gid == group.gr_gid
+            and group.gr_gid > 0
+            and account.pw_dir == str(home(user))
+            and account.pw_shell == "/usr/sbin/nologin",
+            "Unexpected service account.",
+        )
+        result[user] = [account.pw_uid, group.gr_gid]
+    return result
+
+
+def unoccupied(paths):
+    for path in paths:
+        require(not os.path.lexists(path), f"Existing path {path}. Nothing replaced.")
+    for name in FILES:
+        require(
+            run("systemctl", "cat", name, check=False, capture_output=True).returncode
+            != 0,
+            f"Existing unit {name}.",
+        )
+
+
+def attach(state):
+    CTL.symlink_to(ROOT / "fairwayctl")
+    for name in FILES:
+        copy(ROOT / name, UNITS / name, 0o644)
+    system("daemon-reload")
+    if state["enabled"]:
+        system("enable", *state["enabled"])
+    system("start", BOOT)
+    start(SERVICES[1] in state["enabled"])
+
+
+def owned(path):
+    if path == CTL:
+        return path.is_symlink() and path.readlink() == ROOT / path.name
+    return (
+        path.is_file() and not path.is_symlink() and sha(path) == sha(ROOT / path.name)
+    )
+
+
+def detach():
+    system("disable", "--now", *SERVICES)
+    system("stop", BOOT)
+    for path in [CTL, *(UNITS / name for name in FILES)]:
+        require(
+            owned(path),
+            f"Unexpected path {path}.",
+        )
+        path.unlink()
+    ACTIVE.unlink(missing_ok=True)
+    system("daemon-reload")
+
+
+def mkdir(path, mode):
+    path.mkdir()
+    path.chmod(mode)
+
+
+def install(origin, pin):
+    require(
+        Path.cwd().parent == Path("/var/tmp") and Path("bundle").is_file(),
+        "Use the pinned Cloud installer.",
+    )
+    unoccupied(
+        [
+            ROOT,
+            BACKUP,
+            CTL,
+            ACTIVE,
+            CONFIG,
+            *(home(u) for u in USERS),
+            *(UNITS / n for n in FILES),
+        ]
+    )
+    for user in USERS:
+        for db in ("passwd", "group"):
+            require(
+                run("getent", db, user, check=False, capture_output=True).returncode
+                == 2,
+                f"Existing {db} entry for {user}.",
+            )
+    unpack(
+        Path("bundle"),
+        Path.cwd(),
+        {
+            name: 0o700 if name == "fairway" else 0o600
+            for name in MEMBERS - {"fairwayctl"}
+        },
+    )
+    run("/usr/bin/python3", "-E", "-s", "-B", "bootstrap.py", origin, timeout=600)
+    created = []
+    folders = []
+    try:
+        for user in USERS:
+            run(
+                "useradd",
+                "--system",
+                "--user-group",
+                "--home-dir",
+                home(user),
+                "--no-create-home",
+                "--shell",
+                "/usr/sbin/nologin",
+                user,
+            )
+            created.append(user)
+        ids = accounts()
+        for path, mode in (
+            (ROOT, 0o755),
+            (CONFIG, 0o750),
+            (home(USERS[0]), 0o700),
+            (home(USERS[1]), 0o700),
+        ):
+            mkdir(path, mode)
+            folders.append(path)
+        mkdir(ROOT / "releases", 0o755)
+        for name, src in FILES.items():
+            copy(src, ROOT / name, 0o644)
+        copy("fairwayctl", ROOT / "fairwayctl", 0o755)
+        os.chown(CONFIG, 0, ids["fairway"][1])
+        copy("config.toml", CONFIG / "config.toml", 0o640, 0, ids["fairway"][1])
+        for name in ("identity.json", "admin.token"):
+            copy(name, home("fairway-agent") / name, 0o600, *ids["fairway-agent"])
+        for user in USERS:
+            os.chown(home(user), *ids[user])
+            sync_dir(home(user))
+        sync_dir(CONFIG)
+        state = dict(
+            origin=origin,
+            accounts=ids,
+            active=stage(Path("bundle"), pin),
+            previous=None,
+            enabled=list(SERVICES),
+        )
+        save(state)
+        preflight(state["active"])
+        attach(state)
+    except BaseException:
+        print(
+            "Installation failed after enrollment. Revoke the incomplete node in Cloud.",
+            file=sys.stderr,
+        )
+        if CTL.is_symlink():
+            system("disable", "--now", *SERVICES, check=False)
+            system("stop", BOOT, check=False)
+            require(
+                not any(active(unit) for unit in SERVICES),
+                "Stop Fairway before cleaning up.",
+            )
+            for path in [CTL, *(UNITS / n for n in FILES)]:
+                if owned(path):
+                    path.unlink()
+            ACTIVE.unlink(missing_ok=True)
+            system("daemon-reload")
+        for path in reversed(folders):
+            shutil.rmtree(path)
+        for user in reversed(created):
+            run("userdel", user)
+        raise
+    print("Fairway installed. Check the first heartbeat in Cloud.")
+
+
+def safe_paths(folder):
+    paths = [folder, CONFIG, *(home(u) for u in USERS)]
+    for path in paths:
+        require(
+            path.is_dir() and path.resolve() == path,
+            f"Unexpected installation directory {path}.",
+        )
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        target = Path(line.split()[4])
+        require(
+            not any(p == target or p in target.parents for p in paths),
+            "Unmount nested filesystems before removal.",
+        )
+
+
+def remove(state, purge):
+    safe_paths(ROOT)
+    require(not os.path.lexists(BACKUP), "An existing backup blocks removal.")
+    for path in [CTL, *(UNITS / name for name in FILES)]:
+        require(
+            owned(path),
+            f"Unexpected path {path}.",
+        )
+    enabled = [
+        name
+        for name in SERVICES
+        if system("is-enabled", "--quiet", name, check=False).returncode == 0
+    ]
+    save(dict(state, enabled=enabled))
+    detach()
+    ROOT.rename(BACKUP)
+    BACKUP.chmod(0o700)
+    sync_dir(ROOT.parent)
+    if purge:
+        erase()
+    else:
+        print(
+            f"Uninstalled. Private state retained. Restore with sudo {BACKUP}/fairwayctl restore"
+        )
+    print("Revoke the node in Cloud if it is being retired.")
+
+
+def erase():
+    safe_paths(BACKUP)
+    require(
+        not os.path.lexists(ROOT) and not any(active(name) for name in SERVICES),
+        "Unexpected live installation.",
+    )
+    for user in USERS:
+        group = grp.getgrnam(user)
+        require(
+            not group.gr_mem
+            and not any(
+                x.pw_name != user and x.pw_gid == group.gr_gid for x in pwd.getpwall()
+            ),
+            "Service group is shared.",
+        )
+    for path in [CONFIG, *(home(u) for u in USERS)]:
+        shutil.rmtree(path)
+    for user in USERS:
+        run("userdel", user)
+        if (
+            run("getent", "group", user, check=False, capture_output=True).returncode
+            == 0
+        ):
+            run("groupdel", user)
+    shutil.rmtree(BACKUP)
+    print("Local Fairway installation and data purged.")
+
+
+def restore(state):
+    unoccupied([ROOT, CTL, ACTIVE, *(UNITS / n for n in FILES)])
+    verify(BACKUP, state["active"])
+    BACKUP.rename(ROOT)
+    ROOT.chmod(0o755)
+    try:
+        preflight(state["active"])
+        attach(state)
+    except BaseException:
+        if CTL.is_symlink():
+            detach()
+        ROOT.chmod(0o700)
+        ROOT.rename(BACKUP)
+        raise
+    print("Fairway restored.")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="action", required=True)
+    for name in ("boot", "status", "rollback", "recover", "restore"):
+        commands.add_parser(name)
+    setup = commands.add_parser("install")
+    setup.add_argument("origin")
+    setup.add_argument("sha256")
+    update = commands.add_parser("update")
+    update.add_argument("sha256")
+    update.add_argument("--file", type=Path)
+    uninstall = commands.add_parser("uninstall")
+    uninstall.add_argument("--yes", action="store_true", required=True)
+    uninstall.add_argument("--purge", action="store_true")
+    commands.add_parser("purge").add_argument(
+        "--yes", action="store_true", required=True
+    )
+    args = parser.parse_args()
+    require(os.geteuid() == 0, "Run with sudo.")
+    os.umask(0o077)
+    os.environ.clear()
+    os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
+    if args.action == "install":
+        return install(args.origin, args.sha256)
+    folder = BACKUP if args.action in ("restore", "purge") else ROOT
+    require(
+        Path(__file__).resolve() == folder / "fairwayctl",
+        "Run the installed manager from its original directory.",
+    )
+    if args.action == "boot":
+        entry = json.loads((ROOT / "state.json").read_text())["active"]
+        if os.path.lexists(ACTIVE):
+            require(
+                ACTIVE.resolve() == verify(ROOT, entry),
+                "Unexpected release. Run recover.",
+            )
+            return
+        return select(entry)
+    with open("/run/fairwayctl.lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Another Fairway operation is running.") from None
+        state = json.loads((folder / "state.json").read_text())
+        require(state["accounts"] == accounts(), "Service account ownership changed.")
+        if args.action == "status":
+            print("Committed", state["active"]["pin"])
+            print("Previous", state["previous"]["pin"] if state["previous"] else "none")
+            print("Selected", ACTIVE.resolve().name)
+            for service in SERVICES:
+                print(service, "active" if active(service) else "inactive")
+        elif args.action == "restore":
+            restore(state)
+        elif args.action == "purge":
+            erase()
+        elif args.action == "uninstall":
+            remove(state, args.purge)
+        elif args.action == "recover":
+            try:
+                verify(ROOT, state["active"])
+            except (RuntimeError, OSError):
+                # If the boot-time integrity check failed we cannot run the broken
+                # build, even as a rollback target. Use the other verified copy.
+                require(
+                    state["previous"], "Damaged release. Restore a verified backup."
+                )
+                preflight(state["previous"])
+                state = dict(state, active=state["previous"], previous=None)
+                save(state)
+                print(
+                    "Damaged release bypassed. Selected the previous build.",
+                    file=sys.stderr,
+                )
+            preflight(state["active"])
+            system("stop", *SERVICES)
+            select(state["active"])
+            start(
+                system("is-enabled", "--quiet", SERVICES[1], check=False).returncode
+                == 0
+            )
+        else:
+            change(state, args)
+
+
+def interrupted(*_):
+    raise RuntimeError("Operation interrupted.")
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGHUP, interrupted)
+    try:
+        main()
+    except (
+        OSError,
+        ValueError,
+        RuntimeError,
+        KeyError,
+        subprocess.SubprocessError,
+        tarfile.TarError,
+        KeyboardInterrupt,
+    ) as exc:
+        sys.exit(f"fairwayctl: {exc}")

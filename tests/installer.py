@@ -1,7 +1,15 @@
-"""Run only in tests/installer.Dockerfile on an isolated network with no host mounts."""
+"""Destructive end-to-end checks, only inside the disposable offline QEMU guest."""
 
+import fcntl
+import hashlib
+import io
+import os
+import socket
+import tarfile
 from pathlib import Path
 import http.client
+import http.server
+import shutil
 import json
 import ssl
 import subprocess
@@ -12,29 +20,110 @@ import agent
 import control
 
 
-def run():
-    if (
-        not Path("/test/installer-sandbox").is_file()
-        or not Path("/.dockerenv").is_file()
+CTL = Path("/usr/local/sbin/fairwayctl")
+ACTIVE = Path("/run/fairway-active")
+BACKUP = Path("/usr/local/lib/fairway.removed")
+IDENTITY = Path("/var/lib/fairway-agent/identity.json")
+
+
+def command(*args, fail=False, data="", timeout=120):
+    result = subprocess.run(
+        args, input=data, capture_output=True, text=True, timeout=timeout
+    )
+    if (result.returncode == 0) == fail:
+        raise AssertionError((args, result.returncode, result.stdout, result.stderr))
+    return result.stdout + result.stderr
+
+
+def ctl(*args, **kw):
+    return command(CTL, *args, **kw)
+
+
+def revision():
+    token = IDENTITY.with_name("admin.token").read_text().strip()
+    return agent.local(9999, token)[1]["revision"]
+
+
+class Web(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"fairway-test")
+
+    def log_message(self, *_):
+        pass
+
+
+def seed_cert():
+    # Simulate the cached result of an earlier successful ACME order. No external CA.
+    command(
+        "openssl",
+        "req",
+        "-nodes",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-subj",
+        "/CN=site.test",
+        "-addext",
+        "subjectAltName=DNS:site.test",
+        "-days",
+        "1",
+        "-keyout",
+        "site.key",
+        "-out",
+        "site.crt",
+    )
+    (directory,) = Path("/var/lib/fairway/acme").iterdir()
+    cache = directory / (hashlib.sha256(b"site.test").hexdigest() + ".pem")
+    cache.write_bytes(Path("site.crt").read_bytes() + Path("site.key").read_bytes())
+    cache.chmod(0o600)
+    shutil.chown(cache, "fairway", "fairway")
+
+
+def visit():
+    assert (
+        command(
+            "curl",
+            "-fsS",
+            "--max-time",
+            "8",
+            "--cacert",
+            "site.crt",
+            "--resolve",
+            "site.test:443:127.0.0.1",
+            "https://site.test/",
+        )
+        == "fairway-test"
+    )
+
+
+def repack(bundle, valid, filename, replacement, symlink=False):
+    with (
+        tarfile.open(fileobj=io.BytesIO(valid), mode="r:gz") as src,
+        tarfile.open(bundle, "w:gz", compresslevel=1) as dest,
     ):
-        raise SystemExit("installer test requires its disposable container")
-    # systemd is not PID 1 here. Verify real units and execute their commands under the real service users.
-    shim = Path("/usr/sbin/systemctl")
-    shim.write_text("""#!/bin/sh
-set -eu
-case "$1" in
-  cat) exit 1 ;;
-  daemon-reload) systemd-analyze verify /etc/systemd/system/fairway.service /etc/systemd/system/fairway-agent.service ;;
-  enable)
-    /usr/bin/systemctl --root=/ enable "$3"
-    case "$3" in
-      fairway.service) runuser -u fairway -- env FAIRWAY_STATE_DIR=/var/lib/fairway /usr/local/lib/fairway/fairway /etc/fairway/config.toml >/tmp/proxy.log 2>&1 & ;;
-      fairway-agent.service) runuser -u fairway-agent -- /usr/bin/python3 -I -B /usr/local/lib/fairway/agent.py run >/tmp/agent.log 2>&1 & ;;
-    esac ;;
-  *) exit 2 ;;
-esac
-""")
-    shim.chmod(0o755)
+        for item in src:
+            data = src.extractfile(item).read()
+            if item.name == filename:
+                data = replacement
+                item.size = len(data)
+                if symlink:
+                    item.type = tarfile.SYMTYPE
+                    item.linkname = "/etc/passwd"
+            dest.addfile(item, io.BytesIO(data))
+    return hashlib.sha256(bundle.read_bytes()).hexdigest()
+
+
+def run():
+    assert "fairway.vm=1" in Path("/proc/cmdline").read_text().split()
+    assert Path("/proc/1/comm").read_text().strip() == "systemd"
+    web = http.server.ThreadingHTTPServer(("127.0.0.1", 3000), Web)
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    if Path("installed").exists():
+        return after_reboot()
     cert = "/usr/local/share/ca-certificates/panel.crt"
     subprocess.run(
         [
@@ -59,7 +148,8 @@ esac
         ],
         check=True,
     )
-    subprocess.run(["update-ca-certificates"], check=True)
+    with open("/etc/ssl/certs/ca-certificates.crt", "ab") as ca:
+        ca.write(Path(cert).read_bytes())
     origin = "https://127.0.0.1:9443"
     server = control.server(
         "panel.db", ("127.0.0.1", 9443), cert, "panel.key", origin, Path("dist")
@@ -85,17 +175,42 @@ esac
     assert subprocess.run(["sh", "-c", cmd], input="", text=True).returncode != 0
     assert not Path("/etc/fairway").exists()
     bundle.write_bytes(valid)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 9999))
+        command("sh", "-c", cmd, fail=True)
+        assert not Path("/etc/fairway").exists()
+    # A bad service after enrollment must undo local changes and allow a fresh attempt.
+    broken = api("tokens", dict(label="broken", scope="read"))
+    bad = repack(
+        bundle,
+        valid,
+        "fairway-agent.service",
+        b"[Service]\nExecStart=/bin/false\n[Install]\nWantedBy=multi-user.target\n",
+    )
+    failure = command(
+        "sh",
+        "-c",
+        cmd.replace(hashlib.sha256(valid).hexdigest(), bad),
+        data="admin@example.com\nweb:3000:/ready\n" + broken["token"] + "\n",
+        fail=True,
+    )
+    assert "Revoke the incomplete node" in failure and broken["token"] not in failure
+    assert not CTL.exists() and not Path("/etc/fairway").exists()
+    command("getent", "passwd", "fairway", fail=True)
+    command("getent", "passwd", "fairway-agent", fail=True)
+    bundle.write_bytes(valid)
+    print("PASS failed installation cleanup")
     result = subprocess.run(
         ["sh", "-c", cmd],
         input="admin@example.com\nweb:3000:/ready\n" + ticket["token"] + "\n",
         capture_output=True,
         text=True,
-        timeout=45,
+        timeout=120,
     )
     assert ticket["token"] not in result.stdout + result.stderr
     assert result.returncode == 0, (result.stdout, result.stderr)
     for i in range(50):
-        nodes = api("nodes")["items"]
+        nodes = [node for node in api("nodes")["items"] if node["label"] == "vps"]
         if nodes and nodes[0]["last_seen"]:
             break
         time.sleep(0.2)
@@ -130,7 +245,200 @@ esac
         != 0
     )
     assert subprocess.run(["sh", "-c", cmd], input="", text=True).returncode != 0
-    print("Verified curl, checksum, enrollment, units, permissions and first heartbeat")
+
+    assert CTL.is_file(), "installer must install fairwayctl"
+    print(
+        "PASS installation, pinning, occupied port, identity, permissions and first heartbeat"
+    )
+    assert hashlib.sha256(valid).hexdigest() in ctl("status")
+    ctl("rollback", fail=True)
+    for name in ("fairway", "fairway-agent"):
+        command("systemctl", "is-enabled", name)
+    seed_cert()
+    change = dict(
+        id="edit",
+        base=0,
+        kind="apply",
+        plan=dict(
+            sites=[
+                dict(
+                    host="site.test",
+                    path="/",
+                    apps=["web"],
+                    strategy="round_robin",
+                    retries=0,
+                )
+            ],
+            max_body_bytes=1048576,
+            max_conns=500,
+            request_timeout_ms=3000,
+            access_log=False,
+        ),
+    )
+    assert (
+        agent.local(
+            9999, identity.with_name("admin.token").read_text().strip(), change
+        )[0]
+        == 200
+    )
+    assert revision() == 1
+    # Different gzip metadata gives us a second, valid pinned bundle on the HTTPS server.
+    changed = bytearray(valid)
+    changed[4] ^= 1
+    bundle.write_bytes(changed)
+    remote = hashlib.sha256(changed).hexdigest()
+    ctl("update", remote)
+    assert ACTIVE.resolve().name == remote and revision() == 1
+    ctl("rollback")
+    bundle.write_bytes(valid)
+    visit()
+    print("PASS pinned HTTPS update with the original identity")
+    cache = Path("/var/lib/fairway/test-cache")
+    cache.write_text("persistent")
+    Path("identity.hash").write_text(hashlib.sha256(identity.read_bytes()).hexdigest())
+    Path("installed").write_text(str(ACTIVE.resolve(strict=True)))
+    # A power loss can discard an uncommitted /run switch.
+    ACTIVE.unlink()
+    ACTIVE.symlink_to("/nonexistent/trial")
+    Path("boot").write_text(Path("/proc/sys/kernel/random/boot_id").read_text())
+    print("Rebooting with no Cloud available")
+
+
+def after_reboot():
+    assert (
+        Path("boot").read_text() != Path("/proc/sys/kernel/random/boot_id").read_text()
+    )
+    for _ in range(60):
+        try:
+            if revision() == 1:
+                break
+        except OSError:
+            time.sleep(0.25)
+    original = Path("installed").read_text()
+    assert str(ACTIVE.resolve(strict=True)) == original and revision() == 1
+    command("systemctl", "is-active", "fairway-agent")
+    # This application starts *after* the proxy. The first boot probe may
+    # already have marked it unavailable. Allow one 10s health cycle.
+    deadline = time.monotonic() + 18
+    while True:
+        token = IDENTITY.with_name("admin.token").read_text().strip()
+        site = agent.local(9999, token)[1]["stats"]["upstreams"][0]
+        if (site["hosts"][0].get("probe") or {}).get("result") == "ok":
+            break
+        assert time.monotonic() < deadline, site
+        time.sleep(0.25)
+    visit()
+    print("PASS actual systemd reboot, offline operations and revision recovery")
+    bundle = Path("dist", control.BUNDLE)
+    valid = bundle.read_bytes()
+    pin = hashlib.sha256(valid).hexdigest()
+
+    def update(digest, **kwargs):
+        return ctl("update", digest, "--file", bundle.absolute(), **kwargs)
+
+    with open("/run/fairwayctl.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        update(pin, fail=True)
+    update(pin)
+    update("0" * 64, fail=True)
+    update(repack(bundle, valid, "fairway", b"", True), fail=True)
+    update(repack(bundle, valid, "agent.py", b"INVALID PYTHON"), fail=True)
+    assert revision() == 1 and str(ACTIVE.resolve()) == original
+    print(
+        "PASS concurrent update lock, repeat update, bad digest, link and syntax rejection"
+    )
+    bad = repack(
+        bundle, valid, "fairway", b'#!/bin/sh\n[ "$1" = check ] && exit 0\nexit 1\n'
+    )
+    assert "restored" in update(bad, fail=True).lower()
+    assert str(ACTIVE.resolve()) == original and revision() == 1
+    visit()
+    bad_agent = repack(
+        bundle,
+        valid,
+        "agent.py",
+        b'import sys\nsys.exit(1 if "run" in sys.argv else 0)\n',
+    )
+    assert "restored" in update(bad_agent, fail=True).lower()
+    command("systemctl", "is-active", "fairway-agent")
+    visit()
+    print("PASS failed proxy and agent starts with automatic recovery")
+    version = repack(
+        bundle, valid, "agent.py", Path("agent.py").read_bytes() + b"\n# test build B\n"
+    )
+    update(version)
+    assert ACTIVE.resolve().name == version and revision() == 1
+    assert (
+        Path("identity.hash").read_text()
+        == hashlib.sha256(IDENTITY.read_bytes()).hexdigest()
+    )
+    ctl("rollback")
+    assert str(ACTIVE.resolve()) == original and revision() == 1
+    ctl("rollback")
+    assert ACTIVE.resolve().name == version
+    visit()
+    prior = Path(original) / "agent.py"
+    intact = prior.read_bytes()
+    prior.write_bytes(intact + b"# changed outside installer")
+    ctl("rollback", fail=True)
+    prior.write_bytes(intact)
+    assert ACTIVE.resolve().name == version
+    command("systemctl", "disable", "--now", "fairway-agent")
+    ACTIVE.unlink()
+    ACTIVE.symlink_to(original)
+    ctl("recover")
+    assert ACTIVE.resolve().name == version and revision() == 1
+    command("systemctl", "is-active", "fairway-agent", fail=True)
+    visit()
+    print("PASS upgrade, rollback, tamper rejection and offline recovery")
+    ctl("uninstall", fail=True)
+    unit = Path("/etc/systemd/system/fairway.service")
+    before = unit.read_bytes()
+    unit.write_bytes(before + b"# local edit\n")
+    ctl("uninstall", "--yes", fail=True)
+    assert revision() == 1 and unit.read_bytes() != before
+    unit.write_bytes(before)
+    ctl("uninstall", "--yes")
+    assert not CTL.exists() and not ACTIVE.exists() and IDENTITY.exists()
+    command("systemctl", "is-active", "fairway", fail=True)
+    command(BACKUP / "fairwayctl", "restore")
+    assert (
+        revision() == 1
+        and Path("/var/lib/fairway/test-cache").read_text() == "persistent"
+    )
+    assert (
+        Path("identity.hash").read_text()
+        == hashlib.sha256(IDENTITY.read_bytes()).hexdigest()
+    )
+    visit()
+    command("systemctl", "is-active", "fairway-agent", fail=True)
+    print("PASS reversible uninstall, preserving disabled agent and HTTPS")
+    command("systemctl", "stop", "fairway")
+    (ACTIVE / "agent.py").write_text("corrupted")
+    ctl("recover")
+    assert str(ACTIVE.resolve()) == original and revision() == 1
+    visit()
+    print("PASS recovery from damaged active release")
+    marker = Path("/test/keep")
+    marker.write_text("safe")
+    Path("/var/lib/fairway/link").symlink_to(marker)
+    ctl("uninstall", "--yes", "--purge")
+    assert marker.read_text() == "safe"
+    for path in (
+        CTL,
+        BACKUP,
+        ACTIVE,
+        Path("/usr/local/lib/fairway"),
+        Path("/etc/fairway"),
+        IDENTITY.parent,
+        Path("/var/lib/fairway"),
+    ):
+        assert not os.path.lexists(path), path
+    for name in ("fairway", "fairway-agent"):
+        command("getent", "passwd", name, fail=True)
+        command("getent", "group", name, fail=True)
+    print("PASS purge and link safety")
+    Path("complete").touch()
 
 
 if __name__ == "__main__":
