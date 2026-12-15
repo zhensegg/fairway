@@ -91,7 +91,7 @@ jobs:
 
   docker:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -101,16 +101,75 @@ jobs:
         run: python3 tests/compose.py
       - name: Build the installer and verify its lifecycle in a disposable systemd VM
         run: |
-          docker build -t fairway-bundle .
+          docker build --build-arg REVISION="$GITHUB_SHA" -t fairway-bundle .
           container=$(docker create fairway-bundle)
           docker cp "$container:/usr/local/bin/fairway" "$RUNNER_TEMP/fairway"
+          docker cp "$container:/usr/local/bin/fairway-upstream" "$RUNNER_TEMP/upstream"
           docker rm "$container"
           sh deploy/package.sh "$RUNNER_TEMP/fairway" dist
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 nghttp2-client
           bash tests/installer-vm.sh
+      - name: Load test the packaged proxy against the bundled backend
+        run: |
+          ulimit -n 8192
+          python3 tests/load.py --binary "$RUNNER_TEMP/fairway" --upstream "$RUNNER_TEMP/upstream" --soak 20
+      - name: Export the tested image for version tags
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$ ]]
+          test "$(docker run --network none --rm fairway-bundle --version)" = "fairway ${GITHUB_REF_NAME#v}"
+          image="ghcr.io/$GITHUB_REPOSITORY:$GITHUB_REF_NAME"
+          docker tag fairway-bundle "$image"
+          docker save "$image" | gzip -1 > dist/fairway-docker-linux-amd64.tar.gz
+          (cd dist && sha256sum fairway-docker-linux-amd64.tar.gz >> SHA256SUMS)
+          sed "s|blob/main/|blob/$GITHUB_REF_NAME/|g" docs/RELEASE.md > dist/RELEASE.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fairway-linux-x86_64
           path: dist/
           if-no-files-found: error
+
+  publish:
+    needs: [audit, rust, docker]
+    if: github.repository == 'zhensegg/fairway' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fairway-linux-x86_64
+          path: dist
+      - name: Verify the tested artifact and publish a versioned image and GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$ ]]
+          sha256sum --check --strict SHA256SUMS
+          image="ghcr.io/$GH_REPO:$tag"
+          docker load -i fairway-docker-linux-amd64.tar.gz
+          test "$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$GITHUB_SHA"
+          test "$(docker inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = linux/amd64
+          export DOCKER_CONFIG="$(mktemp -d)"
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image" | tee push.log
+          hash=$(grep -Eo 'digest: sha256:[0-9a-f]{64}' push.log | tail -1 | cut -d' ' -f2)
+          [[ "$hash" =~ ^sha256:[a-f0-9]{64}$ ]]
+          digest="ghcr.io/$GH_REPO@$hash"
+          docker pull "$digest"
+          test "$(docker inspect -f '{{.Id}}' "$digest")" = "$(docker inspect -f '{{.Id}}' "$image")"
+          printf '\nImage `%s`\n\nPinned image `%s`\n\nCommit `%s`\n' "$image" "$digest" "$GITHUB_SHA" >> RELEASE.md
+          opts=()
+          if [[ "$tag" == *-* ]]; then opts+=(--prerelease --latest=false); fi
+          gh release create "$tag" --verify-tag --title "Zhensegg Fairway $tag" \
+            --notes-file RELEASE.md "${opts[@]}" install.sh fairway-linux-x86_64.tar.gz \
+            fairway-docker-linux-amd64.tar.gz SHA256SUMS

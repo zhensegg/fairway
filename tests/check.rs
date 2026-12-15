@@ -237,3 +237,30 @@ fn admin_access_policy_and_limits() {
         Some(30000)
     );
 }
+
+#[test]
+fn config_mutations_are_fallible_without_panics() {
+    // Deterministic corpus for every CI run. Exercise the same offline parser
+    // as startup without resolving hosts, opening sockets or writing files.
+    let mut seed = 0x9e37_79b9_u32;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as usize
+    };
+    for _ in 0..10_000 {
+        let mut input = CONFIG.as_bytes().to_vec();
+        for _ in 0..=next() % 6 {
+            let at = next() % input.len();
+            match next() % 3 {
+                0 => {
+                    input.remove(at);
+                }
+                1 => input.insert(at, next() as u8),
+                _ => input[at] = next() as u8,
+            }
+        }
+        let _ = fairway::config::Config::parse(&String::from_utf8_lossy(&input));
+    }
+}

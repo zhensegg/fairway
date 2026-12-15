@@ -135,8 +135,10 @@ pub async fn run_worker(
     ctx: Arc<WorkerCtx>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), BoxError> {
+    let mut connections = tokio::task::JoinSet::new();
     loop {
         let stream = tokio::select! {
+            _ = connections.join_next(), if !connections.is_empty() => continue,
             _ = shutdown.changed() => break,
             s = listener.accept() => match s {
                 Ok((s, _)) => s,
@@ -156,7 +158,8 @@ pub async fn run_worker(
         let timeout = core.header_read_timeout;
         let ctx = ctx.clone();
         // A persistent connection for one site must not stall other sites on this worker.
-        tokio::spawn(async move {
+        let stop = shutdown.clone();
+        connections.spawn(async move {
             let _guard = guard;
             if let Some(config) = tls {
                 let acceptor = tokio_rustls::TlsAcceptor::from(config);
@@ -165,21 +168,32 @@ pub async fn run_worker(
                         let alpn = s.get_ref().1.alpn_protocol();
                         if alpn != Some(crate::tlsfront::ACME_ALPN) {
                             let h2 = alpn == Some(b"h2");
-                            serve_conn(ServerIo::Tls(Box::new(s)), ctx, h2).await;
+                            serve_conn(ServerIo::Tls(Box::new(s)), ctx, h2, stop).await;
                         }
                     }
                     Ok(Err(e)) => tracing::debug!(target: "fairway", "tls handshake failed: {e}"),
                     Err(_) => tracing::debug!(target: "fairway", "tls handshake timed out"),
                 }
             } else {
-                serve_conn(ServerIo::Plain(stream), ctx, false).await;
+                serve_conn(ServerIo::Plain(stream), ctx, false, stop).await;
             }
         });
     }
+    drop(listener);
+    // Keep this runtime alive while Hyper flushes outstanding responses.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
     Ok(())
 }
 
-async fn serve_conn(io: ServerIo, ctx: Arc<WorkerCtx>, alpn_h2: bool) {
+async fn serve_conn(
+    io: ServerIo,
+    ctx: Arc<WorkerCtx>,
+    alpn_h2: bool,
+    mut stop: watch::Receiver<bool>,
+) {
     let remote = peer_of(&io);
     let svc_ctx = ctx.clone();
     let first = Arc::new(tokio::sync::Notify::new());
@@ -201,19 +215,23 @@ async fn serve_conn(io: ServerIo, ctx: Arc<WorkerCtx>, alpn_h2: bool) {
             .http2()
             .max_concurrent_streams(100)
             .max_header_list_size(65536);
-        let res = if http2_only {
-            builder
-                .http2_only()
-                .serve_connection(TokioIo::new(io), service)
-                .await
+        if http2_only {
+            builder = builder.http2_only();
         } else {
             builder
                 .http1()
                 .pipeline_flush(true)
                 .header_read_timeout(Some(header_to))
-                .timer(TokioTimer::new())
-                .serve_connection(TokioIo::new(io), service)
-                .await
+                .timer(TokioTimer::new());
+        }
+        let conn = builder.serve_connection(TokioIo::new(io), service);
+        tokio::pin!(conn);
+        let res = tokio::select! {
+            result=&mut conn=>result,
+            _=stop.changed()=>{
+                conn.as_mut().graceful_shutdown();
+                conn.await
+            }
         };
         if let Err(e) = res {
             tracing::debug!(target: "fairway", "conn error: {e}");

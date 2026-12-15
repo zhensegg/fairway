@@ -50,16 +50,18 @@ client ──▶ accept loop (SO_REUSEPORT, one per worker)
                            └─▶ LB pick (RR cursor / power-of-two-choices)
                                   └─▶ per-worker connection pool
                                          ├─ h1: keep-alive deque, is_ready()-gated
-                                         └─ h2: one multiplexed stream per host
+                                         └─ h2: a multiplexed connection per target
 ```
 
 * **Router** — prefixes sorted by length; returns an `Arc` clone, no strings.
 * **LB** — round-robin via a worker-local cursor; least-conn is approximated by
   *power-of-two-choices* against worker-local activity counters.
 * **Pool** — each snapshot owns a lazy pool per worker and configured
-  target. A short lock protects checkout and return. No lock spans network
-  I/O. Only ready HTTP/1 senders are reused. Switching a configuration
-  retires old pools, including pooled connections with previous TLS settings.
+  target. The HTTP/1 deque returns ready senders only. On a cold HTTP/2
+  target, one request establishes the connection while others wait for the
+  same sender. The lock is released before sending requests. The health
+  task retires idle senders even when no further requests arrive. Switching
+  configuration retires old pools and their TLS settings.
 * **Uploads** — HTTP/1, HTTP/2 and HTTP/3 stream through a shared byte
   budget. The experimental io_uring engine enforces the limit in its
   HTTP/1 relay. An upload with a body is never retried.
@@ -78,6 +80,13 @@ histograms per shard, merged into p50/p90/p99 and Prometheus buckets.
 Config → new immutable `Snapshot { core, registry }` swapped through
 `arc_swap::ArcSwap`. Workers load the snapshot once per request; listeners,
 threads remain active. Each new snapshot starts with empty pools. SIGHUP or `POST /reload` on the admin listener.
+
+## Shutdown
+
+The default engine handles SIGTERM and SIGINT. TCP workers stop accepting
+connections and give HTTP/1 and HTTP/2 responses up to ten seconds to drain.
+QUIC and L4 sessions may be interrupted. A service restart still has a gap
+between listeners. See the [load test guide](LOAD.md) for reproduction.
 
 ## Hot upgrade
 

@@ -184,6 +184,19 @@ upstream="b"
     def reload(self):
         return request(self.admin, "/reload", method="POST")[0]
 
+    @unittest.skipIf("uring" in BIN.name, "Tokio shutdown")
+    def test_sigterm_drains_active_request(self):
+        self.a.started, self.a.resume = threading.Event(), threading.Event()
+        self.start()
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            result = pool.submit(request, self.http, "/pause")
+            self.assertTrue(self.a.started.wait(3))
+            self.proc.terminate()
+            time.sleep(.15)
+            self.a.resume.set()
+            self.assertEqual(result.result(timeout=3), (200, "A/pause"))
+            self.assertEqual(self.proc.wait(timeout=4), 0)
+
     def test_admin_policy_and_rotation(self):
         key = secrets.token_urlsafe(48)
         cfg = self.first.replace("[admin]", f'[admin]\ntoken="{key}"')

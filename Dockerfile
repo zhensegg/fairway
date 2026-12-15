@@ -9,6 +9,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && cp target/release/fairway target/release/examples/upstream target/release/examples/fast_upstream /src/
 
 FROM ubuntu:24.04
+ARG REVISION=unknown
+LABEL org.opencontainers.image.source="https://github.com/zhensegg/fairway" \
+      org.opencontainers.image.revision=$REVISION
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && useradd -r -u 10001 fairway \

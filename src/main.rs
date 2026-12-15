@@ -252,9 +252,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             idle_timeout: Duration::from_secs(cfg.global.pool_idle_timeout_secs),
         });
         let shutdown = shutdown_tx.subscribe();
-        #[cfg(feature = "pin_workers")]
-        pin_worker(i);
         handles.push(std::thread::spawn(move || {
+            #[cfg(feature = "pin_workers")]
+            pin_worker(i);
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -273,9 +273,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(socket) = quic_socket {
         let snap = snap_shared.clone();
         let shutdown = shutdown_rx.clone();
-        #[cfg(feature = "pin_workers")]
-        pin_worker(workers);
         handles.push(std::thread::spawn(move || {
+            #[cfg(feature = "pin_workers")]
+            pin_worker(workers);
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -355,10 +355,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         .build()?;
     rt.block_on(async {
-        let _ = tokio::signal::ctrl_c().await;
+        let mut stop = shutdown_tx.subscribe();
+        #[cfg(unix)]
+        let terminate = async {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut term) => {
+                    term.recv().await;
+                }
+                Err(_) => std::future::pending::<()>().await,
+            }
+        };
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+        if !*stop.borrow() {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {},
+                _ = terminate => {},
+                _ = stop.changed() => {},
+            }
+        }
         eprintln!("[fairway] shutting down");
         let _ = shutdown_tx.send(true);
-        tokio::time::sleep(Duration::from_secs(10)).await; // drain grace
     });
 
     for h in handles {

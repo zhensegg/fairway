@@ -32,6 +32,12 @@ pub async fn run(snap: SharedSnap, mut shutdown: watch::Receiver<bool>) {
             _ = tick.tick() => {}
         }
         let snapshot = snap.load_full();
+        // Idle sockets must expire even when there are no subsequent requests.
+        for shard in &snapshot.registry.shards {
+            for pool in shard.pools.iter().flatten().filter_map(|p| p.get()) {
+                pool.reap();
+            }
+        }
         if generation != snapshot.registry.generation {
             last_probe.clear();
             generation.clone_from(&snapshot.registry.generation);

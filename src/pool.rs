@@ -122,15 +122,15 @@ struct Idle {
 #[derive(Default)]
 struct HostPool {
     h1: std::collections::VecDeque<Idle>,
-    h2: Option<H2Tx>,
 }
 
-/// One pool per snapshot, worker and target. Only lock for checkout/return,
-/// never while opening a connection, sending a body or waiting for a response.
+/// One pool per snapshot, worker and target. H2 serializes connection
+/// establishment only. Each stream gets a clone of the multiplexed sender.
 pub struct Pool {
     max_idle: usize,
     idle_timeout: Duration,
     idle: Mutex<HostPool>,
+    h2: tokio::sync::Mutex<Option<(H2Tx, Instant)>>,
 }
 
 impl Pool {
@@ -139,6 +139,25 @@ impl Pool {
             max_idle,
             idle_timeout,
             idle: Mutex::default(),
+            h2: Default::default(),
+        }
+    }
+
+    pub(crate) fn reap(&self) {
+        if let Ok(mut idle) = self.idle.try_lock() {
+            while idle.h1.front().is_some_and(|item| {
+                item.pushed_at.elapsed() >= self.idle_timeout || item.tx.is_closed()
+            }) {
+                idle.h1.pop_front();
+            }
+        }
+        if let Ok(mut h2) = self.h2.try_lock() {
+            if h2
+                .as_ref()
+                .is_some_and(|(tx, at)| tx.is_closed() || at.elapsed() >= self.idle_timeout)
+            {
+                *h2 = None;
+            }
         }
     }
 
@@ -226,29 +245,24 @@ impl Pool {
         server_name: &str,
         req: Request<Upload>,
     ) -> Result<Response<AnyBody>, ConnError> {
-        for _attempt in 0..2 {
-            let cached = self.idle.lock().unwrap().h2.take();
-            let mut tx = match cached {
-                Some(tx) => tx,
-                None => match self.connect_h2(addr, tls, server_name).await {
-                    Ok(t) => t,
-                    Err(e) => return Err(e),
-                },
-            };
-            if tx.ready().await.is_err() {
-                continue; // dead mux conn, reconnect
-            }
-            match tx.send_request(req).await {
-                Ok(resp) => {
-                    self.idle.lock().unwrap().h2 = Some(tx);
-                    return Ok(resp.map(|b| b.boxed_unsync()));
+        let mut tx = {
+            let mut slot = self.h2.lock().await;
+            if let Some((sender, at)) = slot
+                .as_mut()
+                .filter(|(tx, at)| !tx.is_closed() && at.elapsed() < self.idle_timeout)
+            {
+                *at = Instant::now();
+                sender.clone()
+            } else {
+                let fresh = self.connect_h2(addr, tls, server_name).await?;
+                if self.max_idle > 0 {
+                    *slot = Some((fresh.clone(), Instant::now()));
                 }
-                Err(_) => {
-                    drop(tx);
-                    return Err(ConnError::Exhausted);
-                }
+                fresh
             }
-        }
-        Err(ConnError::Exhausted)
+        };
+        tx.ready().await?;
+        let response = tx.send_request(req).await?;
+        Ok(response.map(|body| body.boxed_unsync()))
     }
 }

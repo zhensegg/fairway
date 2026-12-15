@@ -1,5 +1,6 @@
 """Destructive end-to-end checks, only inside the disposable offline QEMU guest."""
 
+import concurrent.futures
 import fcntl
 import hashlib
 import io
@@ -10,6 +11,7 @@ from pathlib import Path
 import http.client
 import http.server
 import shutil
+import signal
 import json
 import ssl
 import subprocess
@@ -304,6 +306,77 @@ def run():
     print("Rebooting with no Cloud available")
 
 
+def exercise_restarts(version, update, original):
+    # The local application stays up. Allow refused connections during
+    # documented restart windows, never a successful wrong response.
+    done = threading.Event()
+    context = ssl.create_default_context(cafile="site.crt")
+    context.set_alpn_protocols(["http/1.1"])
+
+    def traffic():
+        served = interrupted = 0
+        while not done.is_set():
+            try:
+                with socket.create_connection(("127.0.0.1", 443), timeout=4) as sock:
+                    with context.wrap_socket(sock, server_hostname="site.test") as tls:
+                        tls.sendall(
+                            b"GET / HTTP/1.1\r\nHost: site.test\r\nConnection: close\r\n\r\n"
+                        )
+                        with http.client.HTTPResponse(tls) as response:
+                            response.begin()
+                            assert (
+                                response.status == 200
+                                and response.read() == b"fairway-test"
+                            )
+                served += 1
+            except ssl.SSLCertVerificationError:
+                raise
+            except (OSError, http.client.IncompleteRead):
+                interrupted += 1
+            done.wait(0.08)
+        return served, interrupted
+
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        workers = [pool.submit(traffic) for _ in range(2)]
+        try:
+            pid = command(
+                "systemctl", "show", "-p", "MainPID", "--value", "fairway"
+            ).strip()
+            assert int(pid) > 1
+            os.kill(int(pid), signal.SIGKILL)
+            deadline = time.monotonic() + 25
+            while True:
+                new = command(
+                    "systemctl", "show", "-p", "MainPID", "--value", "fairway"
+                ).strip()
+                if int(new) > 1 and new != pid:
+                    try:
+                        if revision() == 1:
+                            break
+                    except OSError:
+                        pass
+                assert time.monotonic() < deadline, "systemd did not recover the proxy"
+                time.sleep(0.3)
+            visit()
+            update(version)
+            assert ACTIVE.resolve().name == version and revision() == 1
+            visit()
+            ctl("rollback")
+            assert str(ACTIVE.resolve()) == original and revision() == 1
+            visit()
+            ctl("rollback")
+            assert ACTIVE.resolve().name == version and revision() == 1
+            visit()
+        finally:
+            done.set()
+        for worker in workers:
+            served, interrupted = worker.result()
+            assert served > 0
+            print(
+                f"PASS systemd crash and version switches under traffic: {served} HTTPS responses, {interrupted} interrupted"
+            )
+
+
 def after_reboot():
     assert (
         Path("boot").read_text() != Path("/proc/sys/kernel/random/boot_id").read_text()
@@ -366,17 +439,11 @@ def after_reboot():
     version = repack(
         bundle, valid, "agent.py", Path("agent.py").read_bytes() + b"\n# test build B\n"
     )
-    update(version)
-    assert ACTIVE.resolve().name == version and revision() == 1
+    exercise_restarts(version, update, original)
     assert (
         Path("identity.hash").read_text()
         == hashlib.sha256(IDENTITY.read_bytes()).hexdigest()
     )
-    ctl("rollback")
-    assert str(ACTIVE.resolve()) == original and revision() == 1
-    ctl("rollback")
-    assert ACTIVE.resolve().name == version
-    visit()
     prior = Path(original) / "agent.py"
     intact = prior.read_bytes()
     prior.write_bytes(intact + b"# changed outside installer")

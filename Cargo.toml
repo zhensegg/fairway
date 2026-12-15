@@ -1,6 +1,6 @@
 [package]
 name = "fairway"
-version = "0.2.0"
+version = "0.3.0-beta.1"
 edition = "2021"
 description = "Zhensegg Fairway, a thread-per-core reverse proxy and L4 gateway"
 default-run = "fairway"
@@ -54,6 +54,3 @@ required-features = ["uring"]
 [profile.release]
 lto = "thin"
 codegen-units = 1
-
-
-
